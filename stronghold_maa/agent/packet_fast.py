@@ -233,6 +233,8 @@ class PacketMatchState:
     upgrade_cost: int | None = None
     refresh_cost: int | None = None
     free_refreshes: int = 0
+    # 诊断用。账本默认值 0 无法区分最近一帧货架未报价和明确为零。
+    shop_free_field: str = field(default="未知", compare=False, repr=False)
     frozen: bool | None = None
     remaining_deploy: int | None = None
     deploy_cap: int | None = None
@@ -516,6 +518,7 @@ class PacketMatchState:
         self.upgrade_cost = None
         self.refresh_cost = None
         self.free_refreshes = 0
+        self.shop_free_field = "未知"
         self.frozen = None
         self.remaining_deploy = None
         self.deploy_cap = None
@@ -832,6 +835,11 @@ class PacketMatchState:
         if rfv is not None:
             self.refresh_cost = max(0, rfv)
         frv = _safe_int(p.get("free_refreshes"))
+        if isinstance(p.get("shop_cards"), list):
+            value = p.get("free_refreshes")
+            self.shop_free_field = ("缓存" if p.get("restored_from_cache") else
+                                    "缺失" if "free_refreshes" not in p else
+                                    str(value) if type(value) is int and value >= 0 else "无效")
         if frv is not None:
             self.free_refreshes = max(0, frv)
         dcv = _safe_int(p.get("deploy_cap"))

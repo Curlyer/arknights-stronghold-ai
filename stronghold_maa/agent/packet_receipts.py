@@ -384,6 +384,8 @@ class PendingReceipt:
         self.refresh_progress = False
         if self.kind == "refresh":
             # The shadow is the pre-click packet ledger. Never replace it with an OCR read.
+            self.shop_free_field = getattr(state, "shop_free_field", "未知")
+            self.refresh_review_detail = ""
             self.refresh_seq = state.last_seq
             self.refresh_capacity = state.shop_capacity
             self.refresh_entities = self._refresh_entities(state)
@@ -1645,7 +1647,8 @@ class PendingReceipt:
         if self.kind == "refresh":
             info += (f" 余额={self.money}→{state.money} 免费次数={self.free}→{state.free_refreshes}"
                      f" 货架={'有变化' if self.shop != state.shop_cards else '未变'}"
-                     f" 已补点={self.refresh_retry_sent}")
+                     f" 已补点={self.refresh_retry_sent} 货架免费字段={self.shop_free_field}"
+                     f"{self.refresh_review_detail}")
         if self.slot is not None:
             info += f" 槽位=#{self.slot}"
         if self.kind == "sell":
