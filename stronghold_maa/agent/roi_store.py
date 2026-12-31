@@ -235,7 +235,9 @@ def detect_active_viewport(image: Any, *, dark_thresh: float = 28.0) -> tuple[in
         while (w - 1 - right) < max_trim and col_mean[right] <= dark_thresh:
             right -= 1
         cw = right - left + 1
-        # 若检测到真实左右黑边且裁后接近 16:9，则采用精确黑边；否则居中按高度贴合 16:9
+        # 无暗边的 Win32 全宽窗口保留贴边 HUD。实际暗边仍按内层画面定位。
+        if left < 6 and w - 1 - right < 6:
+            return (0, 0, w, h)
         if (left >= 6 or (w - 1 - right) >= 6) and cw >= int(h * 1.55):
             if abs(cw / float(h) - target) <= 0.08:
                 return (left, 0, cw, h)

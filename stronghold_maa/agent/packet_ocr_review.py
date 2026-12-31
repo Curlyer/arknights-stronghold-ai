@@ -29,6 +29,7 @@ class ReviewTarget:
     retry_equip_slot: int | None = None
     empty_equip_slot: int | None = None
     vacant: int | tuple[int, int] | None = None
+    expected_elite: int | None = None
 
     @property
     def label(self) -> str:
@@ -145,7 +146,14 @@ def review_target(r: PendingReceipt, s: PacketMatchState, prev_seq: int) -> Revi
             return None
         # Before repeating a sale, verify that the original unit is still there.
         if not bag and r.can_retry(s):
-            return ReviewTarget(pos, old["name"], cash, completed=False)
+            if (s.is_spectating or s.decision_active
+                    or (s.is_coop_mode and (r.seat is None or r.seat != s.my_seat))
+                    or (r.name and r.name != old["name"])):
+                return None
+            ranks = {bool(u.get("elite")) for u in (*r.board.values(), *r.bench.values())
+                     if u.get("name") == old["name"] and not u.get("is_summon")}
+            elite = int(bool(old.get("elite"))) if len(ranks) > 1 else None
+            return ReviewTarget(pos, old["name"], cash, completed=False, expected_elite=elite)
         if r.slot in r.bench_entity_ids and not r.sale_departed(s):
             return None
         # On-leave rewards can fill the sold slot in the same inventory update.
@@ -243,6 +251,7 @@ class ShopObservation:
     cards: tuple[tuple[int, str, str, int | None], ...]
     unchanged: bool = False
     target: ReviewTarget | None = None
+    closure_sold: tuple[int, ...] = ()
     refresh: Shelf | None = field(default=None, compare=False)
     center: tuple[int, int] | None = field(default=None, compare=False)
 
@@ -253,6 +262,9 @@ def shop_snapshot_current(r: PendingReceipt, s: PacketMatchState, *, allow_offer
         r.kind in {"buy", "refresh", "upgrade", "freeze"} and not r.rejected
         and not r.interrupted(s) and r.round and r.promo == s.in_promo_pick
         and (not r.promo or (allow_offer and r.kind == "buy"))
+        and (r.kind != "refresh" or (
+            not r.refresh_funds_changed and not r.refresh_progress and r.refresh_origin_matches(s)
+            and (not s.is_coop_mode or r.seat is not None) and s.refresh_cost == r.refresh_cost))
         and s.is_rest_phase and s.roster_known and r.money is not None and r.level is not None
         and s.level == r.level and s.money == r.money and s.frozen == r.frozen and s.free_refreshes == r.free
         and s.shop_cards == r.shop and s.bench_units == r.bench and s.board_units == r.board
@@ -260,7 +272,6 @@ def shop_snapshot_current(r: PendingReceipt, s: PacketMatchState, *, allow_offer
                                  and s.board_entity_ids == r.board_entity_ids
                                  and s.overflow_entity_ids == r.overflow_before.keys()))
         and s.equip_bag == r.bag
-        and (r.kind != "refresh" or (not r.refresh_progress and r.refresh_origin_matches(s)))
     )
 
 
@@ -394,7 +405,7 @@ def pending_facing_marker(
 
 
 def pending_buy_button(r: PendingReceipt, *, owner: Any, actor: Any, context: Any,
-                       trace: PacketFastTrace, prior: Any = None):
+                       trace: PacketFastTrace, prior: Any = None, require_offer_names: bool = False, frame=None):
     """Find an already selected, unpaid card. Never infer a selection from its colour alone."""
     from . import classic_shop
     from .vision import ShopSlotReading
@@ -417,13 +428,20 @@ def pending_buy_button(r: PendingReceipt, *, owner: Any, actor: Any, context: An
     elif not 0 < price <= r.money:
         return None
     vis, geo = owner.vision, owner.vision.geo
-    job = actor.ctrl.post_screencap().wait()
-    img = job.get() if job.succeeded else None
+    img = frame
+    if img is None:
+        job = actor.ctrl.post_screencap().wait()
+        img = job.get() if job.succeeded else None
     if img is None or not img.size or img.shape[:2] != (actor.h, actor.w):
         return None
     h, w = img.shape[:2]
     _update_viewport_preserving_layout(geo, img)
     k = classic_shop.panel_scale(img, geo)
+    closure = k is None
+    if closure:
+        if vis.detect_shop_theme(img, default="") != "closure" or actor.k not in (.9, 1.0):
+            return None
+        k = actor.k
     if (not k or not vis.has_detail_panel(img)
             or vis.is_rest_ui_ready_fast(img, k=actor.k) != (True, True)):
         return None
@@ -437,14 +455,33 @@ def pending_buy_button(r: PendingReceipt, *, owner: Any, actor: Any, context: An
         title = vis._run_ocr(context, img, geo.roi_detail_title(w, h))
         if not any(b.score >= .90 and "".join(b.text.split()) == name for b in title):
             return None
-        _, vy, vw, vh = geo.resolve_viewport(w, h)
-        scale = geo.base_scale(vw, vh) * k / .9
-        cards = [geo.shop_card_rect(i, w, h, k) for i in range(6)]
-        column = classic_shop.infer_upgrade_column(img, cards, vy + vh, scale)
-        if not column or column[1] != r.level:
-            return None
+        if closure:
+            # 与 _purchase_card_rect 共用原槽和界面比例，选中后的亮边不能改变卡宽。
+            rect = geo.shop_card_rect(r.slot, w, h, k, theme="closure")
+            if (not rect.x <= point.x < rect.x + rect.w or not rect.y <= point.y < rect.y + rect.h
+                    or r.level is None):
+                return None
+            if r.promo:
+                if any(c.get("uncertain") or c.get("slot", i) != i for i, c in live.items()):
+                    return None
+                names = {i: c["name"] for i, c in live.items()}
+                if vis.closure_offer_matches(context, img, k, r.slot, names, r.level,
+                                             require_names=require_offer_names or prior is not None) is not True:
+                    return None
+            elif vis.closure_shop_level(context, img, k) != r.level:
+                return None
+        else:
+            _, vy, vw, vh = geo.resolve_viewport(w, h)
+            scale = geo.base_scale(vw, vh) * k / .9
+            cards = [geo.shop_card_rect(i, w, h, k) for i in range(6)]
+            column = classic_shop.infer_upgrade_column(img, cards, vy + vh, scale)
+            if not column or column[1] != r.level:
+                return None
         if r.promo:
-            if not vis._has_free_pick_prices(img):
+            if not closure and not vis._has_free_pick_prices(img):
+                return None
+        elif closure:
+            if vis.closure_card_price(context, img, rect) != price:
                 return None
         else:
             tags = classic_shop.tag_strip(img, cards, column[0], vy + vh, scale)
@@ -510,6 +547,17 @@ def read_shop_observation(r: PendingReceipt, *, owner: Any, actor: Any, context:
     if (not offers or sold.intersection(cards)
             or (st.shop_capacity is not None and len(sold) + len(cards) != st.shop_capacity)):
         return None
+    closure_refresh = r.kind == "refresh" and st.theme == "closure"
+    if closure_refresh:
+        # 可露希尔通常没有可读的容量标志。按操作前协议容量核对右对齐的每个物理槽，
+        # 缺失的商品不能自动视作已售，也不能用数量相同的错位空槽补齐。
+        capacity = r.refresh_capacity
+        if capacity is None and r.level in range(1, 7):
+            capacity = 4 if r.level == 1 else 5 if r.level < 4 else 6
+        if (capacity not in (4, 5, 6) or st.upgrade_pending or len(sold) != len(st.sold_shop_slots)
+                or set(cards) | sold != set(range(6 - capacity, 6))
+                or any(type(c.price) is not int or not 0 <= c.price <= 8 for c in cards.values())):
+            return None
 
     def same_shelf(except_slot=None):
         visible = set(offers) - {except_slot}
@@ -523,6 +571,11 @@ def read_shop_observation(r: PendingReceipt, *, owner: Any, actor: Any, context:
     if (st.level == r.level and st.money == r.money and same_credits and same_freeze and same_shelf()
             and (r.kind != "freeze" or r.frozen is not None)
             and (r.kind != "buy" or r.slot in offers)):
+        sold_slots = tuple(sorted(sold)) if closure_refresh else ()
+        if closure_refresh and (r.refresh_funds_changed or (
+                st.refresh_cost is not None and r.refresh_cost is not None and st.refresh_cost != r.refresh_cost)
+                or any(c.get("uncertain") or type(c.get("price")) is not int for c in offers.values())):
+            return None
         if r.kind == "refresh":
             before = shelf(st)
             # Some packet versions omit the refresh quote and freeze state.
@@ -530,8 +583,9 @@ def read_shop_observation(r: PendingReceipt, *, owner: Any, actor: Any, context:
             # unfrozen shelf. The caller requires three identical full reads.
             quote = 0 if r.free else 1 if r.refresh_cost is None else r.refresh_cost
             if before and before.cost == quote and r.frozen is not True:
-                return ShopObservation(st.money, evidence, unchanged=True, refresh=before, center=button(st, actor))
-        return ShopObservation(st.money, evidence, unchanged=True)
+                return ShopObservation(st.money, evidence, unchanged=True, closure_sold=sold_slots,
+                                       refresh=before, center=button(st, actor))
+        return ShopObservation(st.money, evidence, unchanged=True, closure_sold=sold_slots)
 
     if r.kind == "upgrade":
         if (st.level == r.level + 1 and type(r.upgrade_cost) is int and r.upgrade_cost >= 0
@@ -569,26 +623,55 @@ def read_shop_observation(r: PendingReceipt, *, owner: Any, actor: Any, context:
 
 
 def read_shop_price(*, owner: Any, actor: Any, context: Any, trace: PacketFastTrace,
-                    round_num: int, money: int, slot: int, kind: str, name: str) -> int | None:
-    """Read an unselected slot from a fresh shop frame. No taps and no writes to the ledger."""
+                    round_num: int, money: int, slot: int, kind: str, name: str) -> int | str | None:
+    """Only a verified rest view can report 'unpriced'. None means the view is unsafe."""
     vis = owner.vision
     job = actor.ctrl.post_screencap().wait()
     img = job.get() if job.succeeded else None
-    if (img is None or not img.size or img.shape[:2] != (actor.h, actor.w)
-            or vis.has_detail_panel(img) or vis.is_rest_ui_ready_fast(img, k=actor.k) != (True, True)):
+    if img is None or not img.size or img.shape[:2] != (actor.h, actor.w) or vis.has_detail_panel(img):
+        return None
+    ready, expanded = vis.is_rest_ui_ready_fast(img, k=actor.k)
+    if ready is not True or type(expanded) is not bool:
         return None
     trace.ocr_calls += 1
     with vis.same_frame_ocr(context, img):
         screen = vis.read_state(context, img, read_shop=True, k=actor.k, read_covenants=False)
-        if (not screen.is_rest_phase or not screen.shop_expanded or screen.is_battle or screen.is_ready
-                or screen.in_promo_pick or screen.round_num != round_num or screen.money != money
+        seen_round = screen.round_num
+        if seen_round is None and screen.theme == "closure" and not screen.is_question_round:
+            # Check only the expected badge. The adjacent durability is also a small integer.
+            import cv2
+            from .geometry import PixelRect
+
+            vx, vy, vw, vh = vis.geo.resolve_viewport(actor.w, actor.h)
+            badge = img[vy + round(9*vh/540):vy + round(34*vh/540),
+                        vx + round(344*vw/960):vx + round(405*vw/960)]
+            if not badge.size:
+                return None
+            zoom = cv2.resize(badge, (244, 100), interpolation=cv2.INTER_CUBIC)
+            boxes = sorted(vis._run_ocr(context, zoom, PixelRect(0, 0, 244, 100)), key=lambda b: b.x)
+            if len(boxes) == 2:
+                label, digit = boxes
+                value = digit.text.strip()
+                if (label.text.strip() == "回合" and min(label.score, digit.score) >= .95
+                        and 20 <= label.cx <= 95 and 130 <= digit.cx <= 190
+                        and abs(label.cy - digit.cy) <= 12 and -5 <= digit.x - label.x - label.w <= 42
+                        and ((1 <= round_num < 15 and value == str(round_num))
+                             or (round_num == 15 and value in ("??", "？？")))):
+                    seen_round = round_num
+        if (not screen.is_rest_phase or screen.shop_expanded is not expanded or screen.is_battle or screen.is_ready
+                or screen.in_promo_pick or seen_round != round_num or screen.money != money
+                or screen.shop_layout_conflict or (screen.is_question_round and round_num != 15)
                 or slot in screen.uncertain_shop_slots or slot in screen.sold_shop_slots
                 or vis.has_facing_prompt(context, img, include_sell=True)):
             return None
+        if not expanded:
+            return "unpriced"
         card = screen.shop_cards.get(slot)
         if (card is None or card.bought or card.uncertain or card.confidence < 0.85
                 or (card.slot, card.kind, card.name) != (slot, kind, name)):
             return None
+        if card.price is None:
+            return "unpriced"
         return card.price if type(card.price) is int and card.price >= 0 else None
 
 
@@ -622,17 +705,100 @@ def check_equip_source(
                    empty_equip_slot=target.retry_equip_slot, retry_equip_slot=None)
 
 
+def _review_phase_error(phase, round_num: int) -> str | None:
+    if phase.round_num != round_num:
+        return f"回合不符（预期 R{round_num}，读到 {phase.round_num}）"
+    if phase.is_battle or phase.is_ready or phase.in_promo_pick or not phase.is_rest_phase:
+        return "非可操作休整阶段（战斗、已准备、选奖或休整标记缺失）"
+    return None
+
+
+def dismiss_pending_sale(
+    img: Any, r: PendingReceipt, target: ReviewTarget, *, state: PacketMatchState,
+    owner: Any, actor: Any, context: Any, trace: PacketFastTrace, before_click: Callable[[], bool],
+    on_blocked: Callable[[str], None] | None = None,
+) -> bool:
+    """Only release the initial selection. The caller must start inspection on a fresh frame."""
+    def blocked(reason: str) -> bool:
+        if on_blocked:
+            on_blocked(reason)
+        return False
+
+    vis = owner.vision
+    if r.detail_closed:
+        return blocked("本次卖出已取消过一次选中")
+    if context is None or r.kind != "sell" or target.completed or not r.can_retry(state):
+        return blocked("缺少复核上下文或原卖出已不可重试")
+    if vis.find_facing_cancel_button_fast(img) is not None:
+        return blocked("检测到朝向轮盘取消按钮")
+    ready, expanded = vis.is_rest_ui_ready_fast(img, k=actor.k)
+    if not ready:
+        return blocked("休整界面未就绪")
+    trace.ocr_calls += 1
+    with vis.same_frame_ocr(context, img):
+        phase = vis.read_state(context, img, read_shop=False, controls_only=True, k=actor.k,
+                               preserve_camera=True)
+        error = _review_phase_error(phase, r.round)
+        if error:
+            return blocked(error)
+        cash = vis.read_money(context, img, k=actor.k)
+        if cash != target.money:
+            return blocked(f"余额不符（预期 {target.money}，读到 {cash}）")
+        if vis.has_facing_prompt(context, img):
+            return blocked("检测到朝向轮盘或拖拽遮罩")
+        if vis.read_equip_replace_cancel(context, img) is not None:
+            return blocked("检测到装备替换弹窗")
+        title = vis._run_ocr(context, img, owner.geo.roi_detail_title(actor.w, actor.h))
+        if not any(.90 <= b.score <= 1 and "".join(b.text.split()) == target.name for b in title):
+            return blocked("详情姓名未精确匹配或置信度不足 0.90")
+        if target.expected_elite is not None:
+            elite, _ = vis._parse_detail_level_and_elite(context, img, target.name, title)
+            if elite != target.expected_elite:
+                return blocked(f"精锐态不符（预期 {target.expected_elite}，读到 {elite}）")
+        if vis.has_selected_sell_button(context, img, target.position, expanded=expanded, k=actor.k) is not True:
+            return blocked("目标位置附近未确认唯一的「出售」按钮")
+    if not before_click() or r.detail_closed:
+        return blocked("取消选中前控制权或卖出状态已变")
+    occupied = set(state.board_units) | set(state.summon_board_cells)
+    if isinstance(target.position, tuple):
+        occupied.add(target.position)
+    owner._check_auto_input("click_inspect_uncertain")
+    r.detail_closed = True
+    if callable(getattr(actor, "dismiss_detail_safe", None)):
+        actor.dismiss_detail_safe(occupied, owner.geo, shop_expanded=expanded)
+    else:
+        actor.dismiss_detail()
+    time.sleep(.2)
+    return before_click() or blocked("取消选中后控制权或卖出状态已变")
+
+
 def _checked_review_frame(
     *, owner: Any, actor: Any, context: Any, round_num: int, money: int, trace: PacketFastTrace,
     expected_expanded: bool | None, require_expanded: bool, allow_open: bool,
+    on_initial_detail: Callable[[Any], bool] | None = None,
+    on_blocked: Callable[[str], None] | None = None,
 ):
     """Only a confirmed closed drawer on a matching, unobstructed rest frame permits opening it."""
     vis, ctrl, k = owner.vision, actor.ctrl, actor.k
     job = ctrl.post_screencap().wait()
     img = job.get() if job.succeeded else None
-    if (img is None or not img.size or img.shape[:2] != (actor.h, actor.w)
-            or vis.has_detail_panel(img)):
+    if img is None or not img.size or img.shape[:2] != (actor.h, actor.w):
+        if on_blocked:
+            on_blocked("截图不可用或尺寸不符")
         return None
+    if vis.has_detail_panel(img):
+        if on_initial_detail is None:
+            if on_blocked:
+                on_blocked("复查时详情仍未关闭")
+            return None
+        if not on_initial_detail(img):
+            return None
+        # A stuck panel on the new frame always blocks inspection, even for sales.
+        return _checked_review_frame(
+            owner=owner, actor=actor, context=context, round_num=round_num, money=money, trace=trace,
+            expected_expanded=expected_expanded, require_expanded=require_expanded, allow_open=allow_open,
+            on_blocked=on_blocked,
+        )
     ready, expanded = vis.is_rest_ui_ready_fast(img, k=k)
     if not ready:
         return None
@@ -650,10 +816,15 @@ def _checked_review_frame(
         trace.ocr_calls += 1
         phase = vis.read_state(context, img, read_shop=False, controls_only=True, k=k,
                                preserve_camera=not expanded)
-        if (not phase.is_rest_phase or phase.is_battle or phase.is_ready or phase.in_promo_pick
-                or (not expanded and vis.is_shop_expanded(context, img, k=k))
-                or phase.round_num != round_num or vis.read_money(context, img, k=k) != money
-                or vis.has_facing_prompt(context, img, include_sell=True)):
+        error = _review_phase_error(phase, round_num)
+        if error or (not expanded and vis.is_shop_expanded(context, img, k=k)):
+            if on_blocked:
+                on_blocked(error or "商店展开状态冲突")
+            return None
+        cash = vis.read_money(context, img, k=k)
+        if cash != money or vis.has_facing_prompt(context, img, include_sell=True):
+            if on_blocked:
+                on_blocked(f"余额不符（预期 {money}，读到 {cash}）" if cash != money else "检测到轮盘或出售遮罩")
             return None
         if need_open:
             if ((not checked_toggle and vis.shop_toggle_expanded(context, img) is not False)
@@ -687,6 +858,8 @@ def inspect_target(
     target: ReviewTarget, *, owner: Any, actor: Any, context: Any, round_num: int,
     trace: PacketFastTrace, before_click: Callable[[], bool],
     boss_rest: bool = False, on_verified: Callable[[Any], None] | None = None,
+    on_initial_detail: Callable[[Any], bool] | None = None,
+    on_blocked: Callable[[str], None] | None = None,
 ) -> bool:
     """Inspect one operator with the normal OCR detail reader. Do not run an OCR turn."""
     vis = owner.vision
@@ -702,6 +875,8 @@ def inspect_target(
             owner=owner, actor=actor, context=context, round_num=round_num, money=target.money, trace=trace,
             expected_expanded=expected_expanded, require_expanded=needs_open,
             allow_open=allow_open and needs_open,
+            on_initial_detail=on_initial_detail if expected_expanded is None else None,
+            on_blocked=on_blocked,
         )
         if result is None:
             return None
@@ -783,6 +958,12 @@ def inspect_target(
     )
     if not (result and result.panel_opened is True and result.kind == "operator"
             and result.name == target.name and result.confidence >= 0.85):
+        if on_blocked:
+            on_blocked("原格详情未打开或干员姓名未通过复核")
+        return False
+    if target.expected_elite is not None and result.elite != target.expected_elite:
+        if on_blocked:
+            on_blocked("原格干员精锐态未通过复核")
         return False
     if target.equips is not None and tuple(sorted(result.equips or ())) != target.equips:
         return False

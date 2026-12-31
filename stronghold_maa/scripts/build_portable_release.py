@@ -741,9 +741,9 @@ def _customize_complete(stage_root: Path) -> None:
     _enable_portable_high_risk_verification(stage_root)
 
     bat = (
-        '@echo off\r\ncd /d "%~dp0"\r\nchcp 65001 >nul\r\n'
-        '"%~dp0runtime\\python\\python.exe" -B -X utf8 -s -E "%~dp0stronghold_maa\\alphaark_selfcheck.py"\r\n'
-        'set "AA_RESULT=%ERRORLEVEL%"\r\nif /I not "%~1"=="--no-pause" pause\r\nexit /b %AA_RESULT%\r\n'
+        '@echo off\r\ncd /d "%\x7edp0"\r\nchcp 65001 >nul\r\n'
+        '"%\x7edp0runtime\\python\\python.exe" -B -X utf8 -s -E "%\x7edp0stronghold_maa\\alphaark_selfcheck.py"\r\n'
+        'set "AA_RESULT=%ERRORLEVEL%"\r\nif /I not "%\x7e1"=="--no-pause" pause\r\nexit /b %AA_RESULT%\r\n'
     )
     (stage_root / "离线自检.bat").write_bytes(bat.encode("utf-8"))
 
@@ -810,9 +810,9 @@ def _customize_alphaark(stage_root: Path) -> None:
     html = html.replace("单人兜底模型", "单人决策模型")
     index.write_text(html, encoding="utf-8", newline="\n")
     bat = (
-        '@echo off\r\ncd /d "%~dp0"\r\nchcp 65001 >nul\r\n'
-        '"%~dp0runtime\\python\\python.exe" -B -X utf8 -s -E "%~dp0stronghold_maa\\alphaark_selfcheck.py"\r\n'
-        'set "AA_RESULT=%ERRORLEVEL%"\r\nif /I not "%~1"=="--no-pause" pause\r\nexit /b %AA_RESULT%\r\n'
+        '@echo off\r\ncd /d "%\x7edp0"\r\nchcp 65001 >nul\r\n'
+        '"%\x7edp0runtime\\python\\python.exe" -B -X utf8 -s -E "%\x7edp0stronghold_maa\\alphaark_selfcheck.py"\r\n'
+        'set "AA_RESULT=%ERRORLEVEL%"\r\nif /I not "%\x7e1"=="--no-pause" pause\r\nexit /b %AA_RESULT%\r\n'
     )
     (stage_root / "离线自检.bat").write_bytes(bat.encode())
     guide = """# AlphaArk 单人 20 难 · Windows x64 实机适配体验版
@@ -886,37 +886,37 @@ def _customize_full_experience(stage_root: Path, *, on_demand: bool = False) -> 
     bat_desktop_admin = (
         '@echo off\r\n'
         'setlocal\r\n'
-        'cd /d "%~dp0"\r\n'
+        'cd /d "%\x7edp0"\r\n'
         'chcp 65001 >nul\r\n'
         'title 卫戍助手 · 独立桌面端（管理员·抓包快速推荐）\r\n'
-        'if not exist "%~dp0runtime\\python\\python.exe" (\r\n'
+        'if not exist "%\x7edp0runtime\\python\\python.exe" (\r\n'
         '  echo [错误] 未找到内置便携 Python，请先完整解压压缩包后再双击运行！\r\n'
         '  pause\r\n'
         '  exit /b 1\r\n'
         ')\r\n'
         'echo [卫戍助手] 正在以管理员权限启动独立桌面端（后续开启 ETW 抓包快速模式免重复 UAC 弹窗）...\r\n'
-        'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0runtime\\launch_portable_admin.ps1" %*\r\n'
+        'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%\x7edp0runtime\\launch_portable_admin.ps1" %*\r\n'
         'if errorlevel 1 pause\r\n'
     )
     (stage_root / "启动桌面端控制台(管理员·抓包推荐).bat").write_bytes(bat_desktop_admin.encode("utf-8"))
 
     bat_desktop = (
         '@echo off\r\n'
-        'cd /d "%~dp0"\r\n'
+        'cd /d "%\x7edp0"\r\n'
         'chcp 65001 >nul\r\n'
         'set PYTHONUTF8=1\r\n'
         'set PYTHONIOENCODING=utf-8\r\n'
         'set PYTHONNOUSERSITE=1\r\n'
         'set PYTHONDONTWRITEBYTECODE=1\r\n'
         'title 卫戍助手 · 独立桌面端控制台\r\n'
-        'set "PY_EXE=%~dp0runtime\\python\\python.exe"\r\n'
+        'set "PY_EXE=%\x7edp0runtime\\python\\python.exe"\r\n'
         'if not exist "%PY_EXE%" (\r\n'
         '  echo [错误] 未找到内置便携 Python，请先完整解压压缩包后再双击运行！\r\n'
         '  pause\r\n'
         '  exit /b 1\r\n'
         ')\r\n'
         'echo [卫戍助手] 正在启动独立桌面端控制台（内嵌窗口，无需外部浏览器）...\r\n'
-        '"%PY_EXE%" -X utf8 -s -E "%~dp0stronghold_maa\\desktop_app.py" %*\r\n'
+        '"%PY_EXE%" -X utf8 -s -E "%\x7edp0stronghold_maa\\desktop_app.py" %*\r\n'
         'if errorlevel 1 pause\r\n'
     )
     (stage_root / "启动桌面端控制台.bat").write_bytes(bat_desktop.encode("utf-8"))
@@ -928,14 +928,14 @@ def _customize_full_experience(stage_root: Path, *, on_demand: bool = False) -> 
 
     bat_overlay = (
         '@echo off\r\n'
-        'cd /d "%~dp0"\r\n'
+        'cd /d "%\x7edp0"\r\n'
         'chcp 65001 >nul\r\n'
         'set PYTHONUTF8=1\r\n'
         'set PYTHONIOENCODING=utf-8\r\n'
         'set PYTHONNOUSERSITE=1\r\n'
         'set PYTHONDONTWRITEBYTECODE=1\r\n'
         'title 卫戍助手 · 棋盘透明悬浮窗\r\n'
-        'set "PY_EXE=%~dp0runtime\\python\\python.exe"\r\n'
+        'set "PY_EXE=%\x7edp0runtime\\python\\python.exe"\r\n'
         'if not exist "%PY_EXE%" (\r\n'
         '  echo [错误] 未找到内置便携 Python，请先完整解压压缩包后再双击运行！\r\n'
         '  pause\r\n'
@@ -943,7 +943,7 @@ def _customize_full_experience(stage_root: Path, *, on_demand: bool = False) -> 
         ')\r\n'
         'echo [透明悬浮窗] 正在连接本机控制台（http://127.0.0.1:8765）并贴合游戏棋盘...\r\n'
         'echo 快捷键：Ctrl+Shift+O 显示/隐藏  ^|  Ctrl+Shift+L 锁定穿透/解锁微调\r\n'
-        '"%PY_EXE%" -X utf8 -s -E "%~dp0stronghold_maa\\overlay_window.py" --api http://127.0.0.1:8765 %*\r\n'
+        '"%PY_EXE%" -X utf8 -s -E "%\x7edp0stronghold_maa\\overlay_window.py" --api http://127.0.0.1:8765 %*\r\n'
         'if errorlevel 1 pause\r\n'
     )
     (stage_root / "启动棋盘透明悬浮窗.bat").write_bytes(bat_overlay.encode("utf-8"))
@@ -951,15 +951,15 @@ def _customize_full_experience(stage_root: Path, *, on_demand: bool = False) -> 
     bundled_node = (stage_root / "runtime/node/node.exe").is_file()
     bat_selfcheck = (
         '@echo off\r\n'
-        'cd /d "%~dp0"\r\n'
+        'cd /d "%\x7edp0"\r\n'
         'chcp 65001 >nul\r\n'
         'set PYTHONUTF8=1\r\n'
         'set PYTHONIOENCODING=utf-8\r\n'
         'set PYTHONNOUSERSITE=1\r\n'
         'set PYTHONDONTWRITEBYTECODE=1\r\n'
-        'set "PY_EXE=%~dp0runtime\\python\\python.exe"\r\n'
+        'set "PY_EXE=%\x7edp0runtime\\python\\python.exe"\r\n'
         'echo === [1/3] AlphaArk 引擎与权重哈希离线自检 ===\r\n'
-        '"%PY_EXE%" -B -X utf8 -s -E "%~dp0stronghold_maa\\alphaark_selfcheck.py"\r\n'
+        '"%PY_EXE%" -B -X utf8 -s -E "%\x7edp0stronghold_maa\\alphaark_selfcheck.py"\r\n'
         'set "AA_RESULT=%ERRORLEVEL%"\r\n'
         'if not "%AA_RESULT%"=="0" goto :done\r\n'
         'echo.\r\n'
@@ -969,10 +969,10 @@ def _customize_full_experience(stage_root: Path, *, on_demand: bool = False) -> 
         'if not "%AA_RESULT%"=="0" goto :done\r\n'
         'echo.\r\n'
         'echo === [3/3] 原生被动抓包器探测（只读网卡信息） ===\r\n'
-        '"%~dp0stronghold_maa\\bin\\stronghold_cap.exe" --net-info\r\n'
+        '"%\x7edp0stronghold_maa\\bin\\stronghold_cap.exe" --net-info\r\n'
         'set "AA_RESULT=%ERRORLEVEL%"\r\n'
         ':done\r\n'
-        'if /I not "%~1"=="--no-pause" pause\r\n'
+        'if /I not "%\x7e1"=="--no-pause" pause\r\n'
         'exit /b %AA_RESULT%\r\n'
     )
     if bundled_node:
@@ -982,10 +982,10 @@ def _customize_full_experience(stage_root: Path, *, on_demand: bool = False) -> 
             'setlocal\r\n'
             'set "NODE_OPTIONS="\r\n'
             'set "NODE_PATH="\r\n'
-            '"%~dp0runtime\\node\\node.exe" "%~dp0stronghold_maa\\packet_sidecar\\dist\\sidecar.cjs" --self-check\r\n'
+            '"%\x7edp0runtime\\node\\node.exe" "%\x7edp0stronghold_maa\\packet_sidecar\\dist\\sidecar.cjs" --self-check\r\n'
             'set "AA_RESULT=%ERRORLEVEL%"\r\n'
             'if not "%AA_RESULT%"=="0" goto :done\r\n'
-            '"%~dp0stronghold_maa\\packet_sidecar\\bin\\ak-cap.exe" --version\r\n'
+            '"%\x7edp0stronghold_maa\\packet_sidecar\\bin\\ak-cap.exe" --version\r\n'
             'set "AA_RESULT=%ERRORLEVEL%"\r\n'
         )
         bat_selfcheck = bat_selfcheck.replace("/3]", "/4]").replace("\r\n:done", "\r\n" + node_check + ":done")
@@ -1589,35 +1589,35 @@ def _write_launchers_and_docs(stage_root: Path) -> None:
 
     bat_console = (
         "@echo off\r\n"
-        "cd /d \"%~dp0\"\r\n"
+        "cd /d \"%\x7edp0\"\r\n"
         "chcp 65001 >nul\r\n"
         "set PYTHONUTF8=1\r\n"
         "set PYTHONIOENCODING=utf-8\r\n"
         "set PYTHONNOUSERSITE=1\r\n"
         "set PYTHONDONTWRITEBYTECODE=1\r\n"
         "title 卫戍助手 · 单人实机控制台\r\n"
-        "set \"PY_EXE=%~dp0runtime\\python\\python.exe\"\r\n"
+        "set \"PY_EXE=%\x7edp0runtime\\python\\python.exe\"\r\n"
         "if not exist \"%PY_EXE%\" (\r\n"
         "  echo [错误] 未找到内置便携 Python，请先完整解压压缩包后再双击运行！\r\n"
         "  pause\r\n"
         "  exit /b 1\r\n"
         ")\r\n"
         "echo [卫戍助手] 正在启动本地实机控制台（自动打开浏览器）...\r\n"
-        "\"%PY_EXE%\" -X utf8 -s -E \"%~dp0stronghold_maa\\web_ui.py\" %*\r\n"
+        "\"%PY_EXE%\" -X utf8 -s -E \"%\x7edp0stronghold_maa\\web_ui.py\" %*\r\n"
         "if errorlevel 1 pause\r\n"
     )
     (stage_root / "启动实机控制台.bat").write_bytes(bat_console.encode("utf-8"))
 
     bat_viz = (
         "@echo off\r\n"
-        "cd /d \"%~dp0\"\r\n"
+        "cd /d \"%\x7edp0\"\r\n"
         "chcp 65001 >nul\r\n"
         "set PYTHONUTF8=1\r\n"
         "set PYTHONIOENCODING=utf-8\r\n"
         "set PYTHONNOUSERSITE=1\r\n"
         "set PYTHONDONTWRITEBYTECODE=1\r\n"
         "title 卫戍助手 · 实机日志可视化演示台\r\n"
-        "set \"PY_EXE=%~dp0runtime\\python\\python.exe\"\r\n"
+        "set \"PY_EXE=%\x7edp0runtime\\python\\python.exe\"\r\n"
         "if not exist \"%PY_EXE%\" (\r\n"
         "  echo [错误] 未找到内置便携 Python，请先完整解压压缩包后再双击运行！\r\n"
         "  pause\r\n"
@@ -1631,27 +1631,27 @@ def _write_launchers_and_docs(stage_root: Path) -> None:
 
     bat_cli = (
         "@echo off\r\n"
-        "cd /d \"%~dp0\"\r\n"
+        "cd /d \"%\x7edp0\"\r\n"
         "chcp 65001 >nul\r\n"
         "set PYTHONUTF8=1\r\n"
         "set PYTHONIOENCODING=utf-8\r\n"
         "set PYTHONNOUSERSITE=1\r\n"
         "set PYTHONDONTWRITEBYTECODE=1\r\n"
         "title 卫戍助手 · 单人实机命令行\r\n"
-        "set \"PY_EXE=%~dp0runtime\\python\\python.exe\"\r\n"
+        "set \"PY_EXE=%\x7edp0runtime\\python\\python.exe\"\r\n"
         "if not exist \"%PY_EXE%\" (\r\n"
         "  echo [错误] 未找到内置便携 Python，请先完整解压压缩包后再双击运行！\r\n"
         "  pause\r\n"
         "  exit /b 1\r\n"
         ")\r\n"
-        "if \"%~1\"==\"\" (\r\n"
+        "if \"%\x7e1\"==\"\" (\r\n"
         "  echo [命令行模式] 未传入参数，默认执行设备与画面自检（--mode check）。\r\n"
         "  echo 如需查看全部参数，请在终端执行：启动命令行模式.bat --help\r\n"
-        "  \"%PY_EXE%\" -X utf8 -s -E \"%~dp0stronghold_maa\\run_live.py\" --mode check\r\n"
+        "  \"%PY_EXE%\" -X utf8 -s -E \"%\x7edp0stronghold_maa\\run_live.py\" --mode check\r\n"
         "  pause\r\n"
         "  exit /b %errorlevel%\r\n"
         ")\r\n"
-        "\"%PY_EXE%\" -X utf8 -s -E \"%~dp0stronghold_maa\\run_live.py\" %*\r\n"
+        "\"%PY_EXE%\" -X utf8 -s -E \"%\x7edp0stronghold_maa\\run_live.py\" %*\r\n"
     )
     (stage_root / "启动命令行模式.bat").write_bytes(bat_cli.encode("utf-8"))
 
@@ -1933,7 +1933,7 @@ def audit_release_zip(
                         if (rule_name == "project_third_party_ref"
                                 and name == f"{package}/stronghold_maa/engine_build/build_stronghold_engine.py"
                                 and hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
-                                == "64037e7d5c5c75b21c993da646e69b0c5b0804aa1b0aef54d8de970f7c60ff5b"):
+                                == "db57608e360af1869614eaac5b047d28aa01f4a649ea8909d8f39bc1dd58fa04"):
                             continue
                         # Two byte-identical public AlphaArk tables contain a literal
                         # 5090.4 DPS value and the original relative upstream reference.

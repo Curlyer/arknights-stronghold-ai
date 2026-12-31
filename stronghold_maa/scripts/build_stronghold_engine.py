@@ -55,6 +55,10 @@ def features(name: str, text: str) -> str:
     text = text.replace('env!("CARGO_MANIFEST_DIR"), "/../data/', '"./data/')
     text = text.replace('env!("CARGO_MANIFEST_DIR"),"/../data/', '"./data/')
     text = text.replace('env!("CARGO_MANIFEST_DIR")', '"."')
+    if name == "prepjson.rs":
+        # Expose the upstream guarded search without changing its algorithm.
+        sig = "fn search(sh: &'static Shared, gc: &crate::teach::GenCfg, g: &mut Game<'static>,"
+        return replace(text, sig, "pub " + sig.replace("Game<'static>", "Game"))
     if name == "gen.rs":
         # The v0.4.0 release uses the same weights for both kinds of rounds.
         return replace(text, 'G.get_or_init(|| load_env("ECON_GEN_RS_NORMAL")).as_ref()',
@@ -126,9 +130,10 @@ def adapter(arch: str) -> str:
             return Err("经济网络的激活函数与配置不符".into());
         }""")
         body = replace(body, "gen: GenRs,", "gen: &'static GenRs,\n    prep: Option<Preparation>,\n    placement: String,")
+        body = replace(body, "sh: Shared,", "sh: &'static Shared,")
         body = replace(body, "scorer: ScorerRs,", "scorer: Option<ScorerRs>,")
         body = replace(body, "let sh = Shared::load(Some(ECON_MODEL));",
-                       "let (sh, gen, prep) = load_standard(cfg, &econ_model, &placement_model)?;")
+                       "let (sh, gen, prep) = load_standard(cfg, &econ_model, &placement_model)?; let sh: &'static Shared = Box::leak(Box::new(sh));")
         body = replace(body, "gen: GenRs::load(PLACEMENT_MODEL)?,", """gen,
             version: cfg.econ.clone(), placement: cfg.placement.clone(),
             classic, offer_lock: cfg.offer_lock,""")
@@ -327,11 +332,23 @@ def compile_engine(work: Path, tool: Path, gcc: Path, *, check_only: bool = Fals
     }}
     flags = ["-C", "link-self-contained=yes", "-C", "link-arg=-Wl,--no-insert-timestamp",
              "-C", "link-arg=-Wl,--stack,33554432"]
+    host = subprocess.check_output([tool / "bin/rustc.exe", "-vV"], text=True)
+    if "host: x86_64-pc-windows-msvc" in host:
+        flags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/Brepro",
+                 "-C", "link-arg=/STACK:33554432"]
     for directory, label in ((work, "."), (tool, "rust"), (gcc.parent, "gcc")):
         flags.extend("--remap-path-prefix=" + v + "=" + label for v in (str(directory), directory.as_posix()))
     env.update(PATH=os.pathsep.join(map(str, paths)), CARGO_HOME=str(work / "home"),
                CARGO_NET_OFFLINE="true", TEMP=str(work), TMP=str(work), CC=str(gcc),
                AR=str(gcc.with_name("ar.exe")), CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags))
+    if "host: x86_64-pc-windows-msvc" in host:
+        env.pop("CC")
+        env.pop("AR")
+        env["CXXFLAGS"] = "/utf-8"
+        # Split large crates across LLVM workers and avoid machine-local PDB paths.
+        env.update(CARGO_PROFILE_RELEASE_LTO="off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="12",
+                   CARGO_PROFILE_RELEASE_OPT_LEVEL="2",
+                   CARGO_PROFILE_RELEASE_DEBUG="0")
     def cargo(*args: str) -> None:
         subprocess.run([str(tool / "bin/cargo.exe"), *args], check=True, cwd=work, env=env,
                        stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS)

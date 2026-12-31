@@ -48,7 +48,9 @@ class OfflineOCR:
         for name in ("det.onnx", "rec.onnx", "keys.txt"):
             if not (bundle / "model" / "ocr" / name).is_file():
                 raise FileNotFoundError(f"缺少 OCR 资源 {name}")
-        Toolkit.init_option(runtime, {"logging": False, "save_on_error": False, "stdout_level": 1})
+        from .device_discovery import safe_init_maa_toolkit
+
+        safe_init_maa_toolkit(Path(runtime), {"logging": False, "save_on_error": False, "stdout_level": 1})
         self._controller = _ImageOnly()
         self._resource = create_ocr_resource()
         self._tasker = Tasker()

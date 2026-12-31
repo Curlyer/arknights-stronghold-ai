@@ -83,16 +83,25 @@ def test_unapproved_model_database_fails_audit(tmp_path, package, leaf):
         featured.portable.audit_release_zip(archive, package, allow_desktop=True)
 
 
-def test_six_model_manifests_and_advice_are_pinned():
+def test_six_models_experiment_and_advice_are_pinned():
     pins = featured.read_pins()
     assert {Path(n).parent.name for n in pins if n.startswith("stronghold_maa/models/")
             and n.endswith("/manifest.json")} == {
                 "alphaark_v040", "alphaark_rain_hs5", "metav3_split_d2",
-                "uabq_gf_split", "siracusa_v23", "victoria_v1",
+                "uabq_gf_split", "uabq_gf_v07_exp", "siracusa_v23", "victoria_v1",
             }
-    assert {"stronghold_maa/agent/uabq_gf_runtime.py", "模型自检.cmd", featured.INVENTORY} <= pins.keys()
+    assert pins["stronghold_maa/models/uabq_gf_split/manifest.json"] == (
+        "58ac0ca82ee8c7f9aff481fd46097a707304c3fa2ae6bd7da5e84024919ad7b5")
+    prefix = "stronghold_maa/models/uabq_gf_v07_exp/"
+    assert {name.removeprefix(prefix) for name in pins if name.startswith(prefix)} == {
+        "manifest.json", "uabq_gf_econ.json", "uabq_gf_econ.npz"}
+    assert pins[prefix + "manifest.json"] == (
+        "c93d56fa24bdc3ac6a7c01360675566c357fa8d3438c266277a8db55288ded6e")
+    assert {"runtime/check_apupai.py", "stronghold_maa/agent/_bundled_policy.py",
+            "stronghold_maa/agent/uabq_gf_runtime.py", "模型自检.cmd", featured.INVENTORY} <= pins.keys()
     guide = featured.guide(featured.portable.FULL_EXPERIENCE_VERSION)
-    for item in ("啊噗噜派 0.6", "模型自检.cmd", "联机自动托管", "偏好不可用", "只看本次补测"):
+    for item in ("啊噗噜派 0.6", "啊噗噜派 0.7（实验版）", "思考档位", "全量 OCR", "影子继续", "自动重启",
+                 "模型自检.cmd", "联机自动托管", "偏好不可用", "只看本次补测"):
         assert item in guide
 
 

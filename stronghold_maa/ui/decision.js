@@ -56,6 +56,7 @@ function syncWeights() {
   byId("btnWeights").hidden = !info && !model?.files;
   byId("btnWeights").textContent = info ? "查看与导入权重 ›" : "查看权重文件 ›";
   syncBondTrigger(model);
+  syncThinkingModel(model);
   if (!info) return;
   const old = restoredWeights;
   const currentEcon = old?.economyWeight || (weightModel === selected ? byId("selEconomy").value : "");
@@ -337,9 +338,75 @@ bondForm.addEventListener("submit", async event => {
   }
 });
 
+// Save once on release. Status polling must not move the thumb during a drag.
+const thinkingSlider = byId("battleSimLevel");
+const thinkingMarks = [...document.querySelectorAll(".thinking-level [data-level]")];
+const thinkingToggle = byId("chkBattleSimRerank");
+let nativeThinking = false;
+let editingThinking = false;
+const nativeHints = [
+  "0.4.0 · 仅试打，日常推荐",
+  "0.4.0 · 仅试打，约 0.03 到 0.5 秒",
+  "0.4.0 · 试打后搜索，最多 4 秒",
+  "0.4.0 · 试打后搜索，普通 10 秒，联防 15 秒，联机首领 30 秒"
+];
+const simulationHints = [
+  "战斗推演 · 单人深入，联机快速",
+  "战斗推演 · 最多 40 次或 1 秒",
+  "战斗推演 · 最多 160 次或 4 秒",
+  "战斗推演 · 最多 400 次或 10 秒"
+];
+
+function paintThinking() {
+  const index = Number(thinkingSlider.value);
+  thinkingSlider.disabled = !thinkingToggle.checked;
+  thinkingSlider.setAttribute("aria-valuetext", thinkingMarks[index].textContent);
+  thinkingMarks.forEach((button, i) => {
+    button.disabled = thinkingSlider.disabled;
+    button.classList.toggle("chosen", i === index);
+    button.setAttribute("aria-pressed", String(i === index));
+  });
+  let hint = nativeThinking ? nativeHints[index] : simulationHints[index];
+  if (nativeThinking && index >= 2) hint += "。联机至少预留 12 秒，余时不足跳过搜索";
+  byId("thinkingNote").textContent = thinkingSlider.disabled ? "深度思考已关闭，保留所选档位" : hint;
+}
+
+function syncThinkingModel(model) {
+  nativeThinking = model?.native_prepfin === true || model?.id === "alphaark_v040" || model?.id === "rain040";
+  // The native engine has no combat versus stacking preference.
+  byId("placementPreference").hidden = nativeThinking;
+  paintThinking();
+}
+
+function syncThinkingLevel(level, enabled) {
+  if (!editingThinking || !enabled) {
+    const index = thinkingMarks.findIndex(b => b.dataset.level === level);
+    thinkingSlider.value = String(Math.max(0, index));
+  }
+  paintThinking();
+}
+
+function commitThinking() {
+  editingThinking = false;
+  paintThinking();
+  if (!thinkingSlider.disabled) {
+    updateManualSetting({battle_sim_level: thinkingMarks[Number(thinkingSlider.value)].dataset.level});
+  }
+}
+thinkingToggle.addEventListener("change", paintThinking);
+thinkingSlider.addEventListener("input", () => { editingThinking = true; paintThinking(); });
+thinkingSlider.addEventListener("change", commitThinking);
+for (const event of ["blur", "pointercancel", "pointerup"]) {
+  thinkingSlider.addEventListener(event, () => { editingThinking = false; });
+}
+thinkingMarks.forEach((button, i) => button.addEventListener("click", () => {
+  thinkingSlider.value = String(i);
+  commitThinking();
+}));
+
 // One saved value, shared by the OCR and packet control paths.
 const placementSlider = byId("selBattleSimPreference");
-const placementMarks = [...document.querySelectorAll(".sim-marks button")];
+const placementMarks = [...document.querySelectorAll("#placementPreference [data-pref]")];
 const placementHints = ["优先减少漏怪和掉血", "先保战果，再争取更多叠层", "优先叠层，可能损失生命"];
 let editingPlacement = false;
 let pendingPlacement = null;

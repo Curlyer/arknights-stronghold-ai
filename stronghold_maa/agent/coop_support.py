@@ -557,6 +557,12 @@ class CoopRewardClusterResult:
     skipped_reasons: list[str] = field(default_factory=list)
 
 
+def reward_hud_fragment(box: Any, width: int) -> bool:
+    """右侧透出的商店和部署栏残字。只匹配边栏短框，保留卡内用词和完整说明。"""
+    return (box.cx >= .82 * width and box.w <= .12 * width
+            and "".join(box.text.split()) in {"收起", "收起口", "剩余可", "区", "剩余可放", "剩余可放置"})
+
+
 def infer_reward_grid(result: CoopRewardClusterResult, width: int, height: int) -> str:
     """Classify a frame without using the lobby choice. Keep ambiguous grids inert."""
     count = len(result.all_options)

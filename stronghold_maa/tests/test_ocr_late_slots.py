@@ -34,7 +34,7 @@ def _read(vision, labels, *, ready="请选择奖励", price=None, stage=14, size
         if rect == geo.roi_shop_strip(w, h):
             cards = [OcrBox(name, x-22, round(h*.92), 44, 20) for x, name in labels]
             if price is not None:
-                cards.append(OcrBox(str(price), labels[0][0]+round(w*.024), round(h*.755), 18, 22))
+                cards.append(OcrBox(str(price), labels[0][0]+round(w*.024), round(h*.725), 18, 22))
             return cards
         if rect.x > w*.8 and rect.y > h*.8:
             return [OcrBox("收起", round(w*.90), round(h*.90), 50, 26)]
@@ -76,6 +76,16 @@ def test_regular_left_equipment_keeps_its_real_slot_and_price(vision):
     state = _read(vision, [(194, "可靠怀表")], ready="准备就绪", price=2)
     assert not state.in_promo_pick
     assert state.shop_cards[0].price == 2 and state.shop_cards[0].name == "可靠怀表"
+
+
+def test_equipment_price_outside_tag_or_conflicting_must_not_be_guessed(vision):
+    image = np.full((720, 1280, 3), 36, np.uint8)
+    card = vision.geo.shop_card_rect(0, 1280, 720, 1.0, theme="closure")
+    tag = vision._closure_price_rect(card)
+    vision._custom_ocr_fn = lambda *_: []
+    for boxes in ([OcrBox("2", tag.x, card.center.y, 18, 22)],
+                  [OcrBox(n, tag.x, tag.y, 18, 22) for n in ("2", "3")]):
+        assert vision.closure_card_price(None, image, card, strip_boxes=boxes) is None
 
 
 def test_explicit_centered_three_card_row_is_not_a_broken_normal_shelf(vision):

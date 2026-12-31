@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 import traceback
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import wraps
 from pathlib import Path
@@ -679,7 +680,7 @@ class _ShopPurchase:
                 moved = self.actor.move_cursor_off_shop()
                 outcome = "已发送" if moved else "失败，未补发输入"
                 _safe_print(f"  [Win32 移开光标] {self.label} {outcome}，等待新帧核对")
-            self.actor._sleep(160)
+            self.actor._sleep(210 if getattr(self.actor, "is_win32_background", False) is True else 160)
             frame = self._frame()
 
         # 免费晋升三选一的确认按钮常随入场动画延迟出现，给更长的重试窗口；普通货架保持原节奏。
@@ -2110,6 +2111,7 @@ class StrongholdAgentController:
         )
         self.geo = StrongholdGeometry(self.data_dir, roi_config_path=self._roi_path)
         self.vision = StrongholdVision(self.geo, self.data_dir)
+        self.read_manual_control()
         self._brains: dict[tuple[str, str, str, str], OnnxStrongholdBrain] = {}
         self._active_brain: OnnxStrongholdBrain | None = None
         # 抓包信息源（info_source: vision / auto / packet；默认 vision 保证原行为零变化）
@@ -2180,6 +2182,9 @@ class StrongholdAgentController:
         self.unit_equipped_items: dict[str, list[str]] = {}
         self._swaps_done_by_round: dict[int, int] = {}
         self._deferred_deploy_slots: set[int] = set()
+        from .live_restart import TurnMonitor
+        self._turn_monitor = TurnMonitor()
+        self._live_restart_enabled = False
         self._last_turn_round: int = 0
         self._last_observed_ocr_round: int = 0
         self._ocr_prep_budget: CoopPrepBudget | None = None
@@ -5811,7 +5816,7 @@ class StrongholdAgentController:
         """让抓包模式的「三合一免费晋升三选一」跨步骤保持识别，并把候选卡规整到屏幕右起 3 格。
 
         - 引擎 sidecar 已经透出 note/options/picked 时，in_promo_pick 由协议直接置位；
-        - 老快照没有这些字段时，按「1~3 张同阶 0 金干员」的卡片形态兜底识别；
+        - 老快照没有这些字段时，按「1 至 3 张同阶 0 金干员」的卡片形态兜底识别；
         - 不管哪条路，都要按物理槽位 3/4/5 重新生成点击点与卡面矩形，不能沿用旧槽位坐标。
         """
         if not st.is_rest_phase or not st.shop_expanded:
@@ -5907,6 +5912,9 @@ class StrongholdAgentController:
         force_vision: bool = False,
     ):
         """统一实时读屏入口。vision 模式 100% 透传原 self.vision.read_state。"""
+        if hasattr(self, "_control_path"):
+            self.read_manual_control()
+
         def read_vision():
             # Existing OCR adapters do not all accept optional keywords.
             options = {}
@@ -7782,6 +7790,12 @@ class StrongholdAgentController:
         state = read_control(self._control_path, self._last_control_preferences, board_default=BOARD_VERIFY_MODE_HIGH_RISK)
         if not state.get("control_unavailable"):
             self._last_control_preferences = control_preferences(state)
+        vision = getattr(self, "vision", None)
+        if isinstance(vision, StrongholdVision):
+            enabled = state.get("vision_ai_enabled") is True and not state.get("control_unavailable")
+            if vision.vision_ai_enabled and not enabled and vision._vision_ai is not None:
+                vision._vision_ai.reset_match()
+            vision.vision_ai_enabled = enabled
         return state
 
     def read_active_preset(self) -> dict[str, Any] | None:
@@ -8170,13 +8184,17 @@ class StrongholdAgentController:
         if self._resolve_play_mode() != PLAY_MODE_COOP or self._match_settled:
             return None
         bridge = self._packet_bridge
+        last_round = getattr(self._last_live_state, "round_num", None)
         if bridge is not None:
             if self._watching_teammate() or bridge.is_decision_active():
                 return None
             if bridge.is_in_battle():
                 return bridge.pf.state.round_num
-        # During OCR fallback the last packet can still refer to a previous round.
-        return getattr(self._last_live_state, "round_num", None)
+            # 切场时旧战斗横幅还在。已确认同轮或更新的休整期时，不再展开交流面板。
+            packet_round = bridge.pf.state.round_num
+            if last_round and packet_round and packet_round >= last_round and bridge.is_rest_turn_ready()[0]:
+                return None
+        return last_round
 
     def check_coop_emote(self, image: Any) -> Emote | None:
         # Manual control was polled first. No additional OCR, disk reads or
@@ -9836,6 +9854,10 @@ class StrongholdAgentController:
                                 executed.append(cname)
                                 _safe_print("[手动纠正 · 确认开打] 已发送「准备就绪」")
                             continue
+                        # 先解除等待并保留本轮防重放限制。清遮罩期间即使暂停也不丢失指令。
+                        bridge = getattr(self, "_packet_bridge", None)
+                        release = getattr(bridge, "force_clear_receipt", None)
+                        review = release() if callable(release) and not dry_run else ""
                         cleared = self._clear_screen_overlays_for_force_continue(
                             context, controller, actor, image, ui_scale
                         )
@@ -9849,7 +9871,7 @@ class StrongholdAgentController:
                     self._force_continue_hits = 0
                     self._skip_shop_requested = False
                     skip_to_ready = bool(item.get("skip_to_ready", False))
-                    if skip_to_ready and not clicked_ready and not self.read_manual_control()["paused"]:
+                    if skip_to_ready and not review and not clicked_ready and not self.read_manual_control()["paused"]:
                         # 手动请求跳过本次卡点，仍要核实当前回合、场上干员和按钮，不更改长期偏好。
                         try:
                             verified = self._finish_unattended(
@@ -9858,8 +9880,6 @@ class StrongholdAgentController:
                             clicked_ready = bool(verified.get("ready_submitted"))
                         except _AutoInputStopped:
                             pass
-                    check_sale = getattr(getattr(self, "_packet_bridge", None), "review_manual_sale", None)
-                    review = check_sale() if not clicked_ready and callable(check_sale) else ""
                     result = review or ("已强制发送就绪" if clicked_ready else "交还 AI 继续执行")
                     _safe_print(f"[强制继续] 遮罩清理={cleared or ['无']}，{result}")
                     executed.append("force_continue_now")
@@ -12334,6 +12354,8 @@ class StrongholdAgentController:
         """执行一局结束结算、返回主页、断线重连及自动开下一局引导点击。"""
         cfg = self._parse_param(raw_param)
         step = str(cfg.get("step") or "").strip()
+        if step in ("search_coop", "settlement", "confirm_info", "enter_solo"):
+            self._live_waiting("匹配或结算")
         label = str(cfg.get("label") or step)
         # 兼容尚未重载资源的旧入口，禁止使用旧闪电图标的匹配框。
         if step == "enter_quick":
@@ -14622,14 +14644,33 @@ class StrongholdAgentController:
             return "verify_ocr"
         return "waiting_shop_open" if ready else "waiting_client_rest_ui"
 
+    def request_stall_restart(self, reason: str) -> bool:
+        """仅实机入口启用，退出前主线程仍须再查一次控制权。"""
+        from .live_restart import enabled, startup_error
+        if (not self._live_restart_enabled or getattr(self, "loop_stop_requested", False)
+                or not reason or startup_error(reason) or not enabled(self.read_manual_control())):
+            return False
+        self._turn_monitor.reason = reason
+        return True
+
+    def _live_waiting(self, phase):
+        monitor = getattr(self, "_turn_monitor", None)
+        if monitor is not None:
+            monitor.observe(None, "", {}, 0.)
+            if getattr(self, "_live_wait_phase", None) != phase:
+                self._live_wait_phase = phase
+                _safe_print(f"[托管阶段] 等待{phase}")
+
     def check_rest_phase(self, context: Any, image: Any) -> tuple[bool, dict[str, Any]]:
         is_coop = self._resolve_play_mode() == PLAY_MODE_COOP
         self._save_live_preview(image, min_interval=COOP_PREVIEW_MIN_INTERVAL_SEC if is_coop else 1.2)
         if self._watching_teammate(image):
+            self._live_waiting("观战结束")
             return False, {"is_rest_phase": False, "is_ready": False, "source": "spectator"}
         # A visible modal overrides both the underlying HUD and a packet that arrived early.
         notice = self.vision.coop_wait_notice(context, image) if is_coop and context is not None else None
         if notice in ("coop_reconnecting", "coop_restriction"):
+            self._live_waiting("联机恢复")
             if notice == "coop_restriction":
                 phase, message = "联机限制提示", "游戏提示将限制联合模拟，请查看游戏内通知"
             else:
@@ -14648,6 +14689,7 @@ class StrongholdAgentController:
                 if hasattr(bridge, "set_screen_size"):
                     bridge.set_screen_size(int(image.shape[1]), int(image.shape[0]))
             if hasattr(bridge, "is_decision_active") and bridge.is_decision_active():
+                self._live_waiting("选奖")
                 return False, {
                     "round": bridge.pf.state.round_num,
                     "is_rest_phase": False,
@@ -14657,6 +14699,7 @@ class StrongholdAgentController:
             if image is not None and hasattr(bridge, "clear_stale_ready_if_visible"):
                 bridge.clear_stale_ready_if_visible(image, self.vision)
             if hasattr(bridge, "waiting_for_manual_ready") and bridge.waiting_for_manual_ready() is True:
+                self._live_waiting("手动就绪")
                 return False, {
                     "round": bridge.pf.state.round_num, "is_rest_phase": True,
                     "is_ready": False, "source": "packet_fast_wait_manual",
@@ -14696,6 +14739,7 @@ class StrongholdAgentController:
                     "source": "packet_fast",
                 }
             if bridge.is_in_battle():
+                self._live_waiting("战斗结束")
                 return False, {
                     "round": bridge.pf.state.round_num,
                     "is_rest_phase": False,
@@ -14726,6 +14770,8 @@ class StrongholdAgentController:
         else:
             st = self.read_live_state(context, image, read_shop=False)
         self._remember_observed_round(st)
+        if st.is_ready or getattr(st, "is_battle", False):
+            self._live_waiting("战斗结束")
         hit = bool(st.is_rest_phase and not st.is_ready)
         if self._active_brain is not None:
             self._maybe_unlock_override_on_round(st.round_num, self._active_brain)
@@ -15215,6 +15261,60 @@ class StrongholdAgentController:
     @_guarded_action
     def execute_rest_turn(self, context: Any, controller: Any, raw_param: Any) -> dict[str, Any]:
         cfg = self._parse_param(raw_param)
+        monitor = getattr(self, "_turn_monitor", None)
+        if not monitor or cfg.get("dry_run") or self._watching_teammate():
+            return self._execute_rest_turn_checked(context, controller, raw_param)
+        self._live_wait_phase = None
+        _safe_print("[托管阶段] 休整")
+        result = self._execute_rest_turn_checked(context, controller, raw_param)
+        if not isinstance(result, dict):
+            return result
+        bridge = getattr(self, "_packet_bridge", None)
+        pf = getattr(bridge, "pf", None)
+        reason = result.get("degraded_reason") or ("observe_aborted" if result.get("observe_aborted") else "")
+        control = self.read_manual_control()
+        # 仅在本人休整、反复无动作且 OCR 兜底也没能推进时认定断流。
+        state = getattr(pf, "state", None)
+        waiting = any(getattr(state, k, False) for k in (
+            "is_spectating", "is_ready", "is_battle", "decision_active", "is_question_round", "yielding_after_cancel"))
+        if (not waiting and not result.get("actions") and not result.get("gestures")
+                and getattr(state, "is_rest_phase", False) and getattr(state, "round_num", None)
+                and getattr(pf, "source", None) and not getattr(self, "loop_stop_requested", False)):
+            from .live_restart import startup_error
+            status = pf.source.status()
+            if (status.state in ("error", "stopped") and status.source_kind in ("passive_sniffer", "local_bridge")
+                    and not startup_error(str(status.last_error))):
+                reason = "抓包持续断流且 OCR 兜底无推进"
+        if (result.get("ready_clicked") or result.get("waiting_for_ready") or result.get("paused")
+                or control.get("paused") or cfg.get("pause_before_ready") or control.get("pause_before_ready")
+                or control.get("pending_commands") or control.get("control_unavailable")
+                or getattr(self, "loop_stop_requested", False)
+                or result.get("reason") in ("spectator", "manual_ready") or waiting):
+            self._live_waiting("战斗结束或人工处理")
+            return result
+
+        # 后台抓包线程可能刚好在更新货架，锁内只取一次一致的本人快照。
+        from .packet_fast import PacketMatchState
+        with getattr(bridge, "_lock", nullcontext()):
+            sample = state.rest_progress() if isinstance(state, PacketMatchState) else None
+        now = time.monotonic()
+        if sample:
+            monitor.sample(*sample, control, now, _safe_print)
+        if reason in ("shadow_blocked", "waiting_for_verification", "observe_aborted", "error",
+                      "input_channel_error", "shadow_stalled", "receipt_finish", "抓包持续断流且 OCR 兜底无推进"):
+            _safe_print(f"[托管阶段] 未推进 {reason}")
+        else:
+            reason = ""
+            if result.get("actions") and not sample:
+                _safe_print("[托管阶段] 推进")
+            elif not result.get("actions") and not result.get("gestures"):
+                _safe_print("[托管阶段] 未推进 " + ("等待本人回执" if result.get("packet_wait") else "休整空转"))
+        monitor.observe(sample or (getattr(state, "round_num", self._last_turn_round), None),
+                        reason, control, now, tracking=bool(sample))
+        return result
+
+    def _execute_rest_turn_checked(self, context, controller, raw_param):
+        cfg = self._parse_param(raw_param)
         dry_run = bool(cfg.get("dry_run", False))
         self._verify_locked_runtime_cfg(
             cfg,
@@ -15280,6 +15380,9 @@ class StrongholdAgentController:
             if not dry_run and getattr(bridge, "waiting_for_manual_ready", lambda: False)() is True:
                 return {"ok": True, "actions": [], "gestures": 0, "ready_clicked": False,
                         "waiting_for_ready": True, "reason": "manual_ready"}
+            if not dry_run and getattr(bridge, "finishing_receipt", lambda: False)() is True:
+                return {"ok": True, "degraded": True, "degraded_reason": "receipt_finish",
+                        "actions": [], "gestures": 0, "ready_clicked": False}
             if not dry_run and getattr(bridge, "waiting_for_packet", lambda: False)() is True:
                 return {"ok": True, "degraded": True, "degraded_reason": "waiting_for_packet",
                         "packet_wait": True, "actions": [], "gestures": 0, "ready_clicked": False}
@@ -15562,7 +15665,7 @@ class StrongholdAgentController:
 
         if cur is not None and getattr(cur, "size", 0) and hasattr(self.vision, "has_detail_panel"):
             if cur.shape[:2] == (actor.h, actor.w) and self.vision.has_detail_panel(cur):
-                state = self.vision.read_state(context, cur, read_shop=False, controls_only=True, k=ui_scale)
+                state = self.vision.read_state(context, cur, read_shop=True, controls_only=True, k=ui_scale)
                 if (state.is_rest_phase and not (state.is_ready or state.is_battle or state.in_promo_pick)
                         and self._state_round_token(state) is not None
                         and not self.vision.has_facing_prompt(context, cur, include_sell=True)):
@@ -17383,6 +17486,9 @@ class StrongholdAgentController:
                         _safe_print(
                             f"  [自动对账止损] R{self._round_log_tag(st)} 同回合连续 2 次对账后仍触发相同异常：{exc}"
                         )
+                        from .live_restart import startup_error
+                        if not startup_error(str(exc)):
+                            self.request_stall_restart("OCR 连续两次对账后相同异常")
                         raise
                     if not dry_run and self._can_auto_reconcile_alphaark(
                         exc,
@@ -17875,8 +17981,9 @@ class StrongholdAgentController:
                     upgrade_check = {"level": st.level, "money": st.money, "waits": 0, "spent": False, "unchanged": 0}
             elif act == ACT_REFRESH:
                 if not dry_run:
-                    shop_verifier.begin_refresh(st, st.free_refreshes or int(st.refresh_cost == 0))
-                actor.refresh_shop(shop_expanded=st.shop_expanded, button_center=st.refresh_button_center)
+                    shop_verifier.dispatch_refresh(actor, st, st.free_refreshes or int(st.refresh_cost == 0))
+                else:
+                    actor.refresh_shop(shop_expanded=st.shop_expanded, button_center=st.refresh_button_center)
                 self._shop_inspect_cache.clear()
                 self._shop_inspect_status.clear()
                 self._inspected_shop_sig = None

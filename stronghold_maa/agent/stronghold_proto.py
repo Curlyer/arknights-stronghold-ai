@@ -3889,6 +3889,7 @@ class StrongholdBinaryDecoder:
         self.my_seat: int | None = None
         self._seat_confirmed = False
         self.view_seat: int | None = None
+        self._spectator_prep_round: int | None = None
         self.room_state: int | None = None
         self.battle_addr: str | None = None
         self.mode_id: str = ""
@@ -3961,6 +3962,7 @@ class StrongholdBinaryDecoder:
         self.my_seat = None
         self._seat_confirmed = False
         self.view_seat = None
+        self._spectator_prep_round = None
         self.mode_id = ""
         self.map_id = ""
         self.boss_id = None
@@ -4572,9 +4574,12 @@ class StrongholdBinaryDecoder:
             elif direction == "s2c" and msg in (300, 302, 306, 310, 311, 354):
                 self._roster_buy = None
 
-        # 淘汰后仍会收到被观战者的商店、装备、决策回执。只让开局和回合帧重新核实归属。
-        if self.phase == "spectator" and not (direction == "s2c" and msg in (802, 300, 302)):
-            return out
+        # 355 只能改变视角线索，不能单独恢复控制权。淘汰后连本席旧库存也不接收。
+        if self.phase == "spectator":
+            if direction == "c2s" and msg == 355 and frame.data and self.last_hp:
+                self.view_seat = frame.data[0]
+            if direction != "s2c" or msg not in (802, 300, 302, 306):
+                return out
 
         if direction == "s2c":
             if msg == 802:
@@ -5526,14 +5531,16 @@ class StrongholdBinaryDecoder:
                 self._seat_confirmed = True
             own = next((s.head for s in segs if s.head and s.head.seat == self.my_seat
                         and s.head.round == signal.round), None)
-            out_of_play = own is not None and own.hp == 0 and len(segs) > 1
-            if self.phase == "spectator" and self.last_hp == 0 and (own is None or own.hp == 0):
+            out_of_play = own is not None and own.hp == 0 and (len(segs) > 1 or self.phase == "spectator")
+            eliminated = self.phase == "spectator" and self.last_hp == 0
+            if eliminated:
                 out_of_play = True
             if viewing != self.my_seat or out_of_play:
                 self.view_seat = viewing
                 self.phase = "spectator"
+                self._spectator_prep_round = signal.round if signal.phase == "prep" and data[1] == 3 else None
                 self.round_num = signal.round
-                if own is not None:
+                if own is not None and not eliminated:
                     self.last_hp = own.hp
                 self.is_ready = False
                 self.last_in_promo_pick = False
@@ -5842,6 +5849,21 @@ class StrongholdBinaryDecoder:
         seat = data[0]
         if seat < 1 or seat > 4:
             return
+        returning = self.phase == "spectator"
+        if returning:
+            # 306 自身没有独立阶段字段。同轮须已有休整证据，新轮须有完整商店和布局。
+            if (not self._seat_confirmed or seat != self.my_seat or not self.last_hp or data[1] != 0
+                    or data[2] > 120 or not 1 <= data[4] <= 6
+                    or not self.round_num or not self.round_num <= data[3] <= 15):
+                return
+            if data[2] == 0:
+                self.last_hp = 0
+                self.round_num = data[3]
+                out.append(("round_sync", self._spectator_snapshot(306), ts_sec))
+                return
+            if (self.view_seat not in (None, seat) or self.is_ready or self.decision_active
+                    or (data[3] == self.round_num and self._spectator_prep_round != self.round_num)):
+                return
         if self.my_seat is None and (self.view_seat is None or self.view_seat == seat):
             self.my_seat = seat
             self._sync_my_diy_fallback()
@@ -5860,6 +5882,16 @@ class StrongholdBinaryDecoder:
         round_num = data[3]
         if not (1 <= round_num <= 30):
             return
+        contents = parse_player_contents(data, 12, self.catalog.char_ids, self.catalog.item_ids)
+        offers = parse_shop(data, 12)
+        if returning:
+            if (contents is None or not offers or contents[0].unknown_char_ids or contents[0].unknown_item_ids
+                    or len({o.index for o in offers}) != len(offers)
+                    or not any(o.price > 0 for o in offers)
+                    or any(proto_shop_slot_to_screen(o.index) is None
+                           or not (self.catalog.is_char(o.chess) or self.catalog.is_item(o.chess))
+                           for o in offers)):
+                return
         if self.round_num != round_num:
             self.round_num = round_num
             self.round_kills = 0
@@ -5889,7 +5921,6 @@ class StrongholdBinaryDecoder:
             unk_bands.append(str(cmd_info["id"]))
 
         previous_roster = self.roster
-        contents = parse_player_contents(data, 12, self.catalog.char_ids, self.catalog.item_ids)
         roster = contents[0] if contents is not None else parse_roster(data, self.catalog.char_ids, self.catalog.item_ids)
         if roster is not None:
             self.roster = roster
@@ -5900,7 +5931,6 @@ class StrongholdBinaryDecoder:
             self.layout = contents[1]
             self.layout_known = True
 
-        offers = parse_shop(data, 12)
         shop_cards: list[dict[str, Any]] | None = None
         in_promo_pick = False
         frozen: bool | None = None
@@ -5936,6 +5966,8 @@ class StrongholdBinaryDecoder:
                                    and data[2] <= 120 and 1 <= data[4] <= 6),
             "source_msg": 306,
         }
+        if self.view_seat is not None:
+            payload["view_seat"] = self.view_seat
         if payload["inventory_observed"]:
             removed_id = _single_removed_item(previous_roster, roster)
             if removed_id is not None:
@@ -5975,6 +6007,12 @@ class StrongholdBinaryDecoder:
         )
         if frame_unk:
             payload["unknown_ids"] = frame_unk
+        if returning:
+            if frame_unk or in_promo_pick:
+                return
+            self.phase = "prep"
+            self.view_seat = self._spectator_prep_round = None
+            payload.update(is_spectating=False, view_seat=seat, is_rest_phase=True)
         out.append(("round_sync", payload, ts_sec))
 
     def _on_354(self, data: bytes, ts_sec: float, out: list[tuple[str, dict[str, Any], float]]) -> None:

@@ -777,7 +777,7 @@ async function loadConfiguration() {
 }
 
 const WIN32_INPUT_HINTS = {
-  seize: "前台独占（FramePool + Seize）：支持 D/S/X 快捷键，运行时会接管鼠标。",
+  seize: "前台独占（FramePool + Seize）：支持 D 刷店 / S 冻结 / A 调度中心 / C 就绪 / X 卖牌快捷键，运行时会接管鼠标。",
   anchored_touch: "后台触控（PrintWindow + AnchoredTouch）：不抢鼠标，窗口被遮挡时短暂置顶；自动改用纯坐标点击与拖拽。",
   window_pos: "后台实验（PrintWindow + WindowPos）：不占鼠标，点击时游戏窗口会短暂微移；自动改用纯坐标点击与拖拽。",
 };
@@ -1249,6 +1249,11 @@ function applyManualPreferences(mc) {
   setC("chkAutoEquip", mc.auto_equip !== false);
   setC("chkAutoCommanderSkill", mc.auto_commander_skill !== false);
   setC("chkBlockRiskyFallbacks", mc.block_risky_fallbacks !== false);
+  setC("chkVisionAiEnabled", mc.vision_ai_enabled === true);
+  const visionMode = byId("vaiMode");
+  if (visionMode) visionMode.textContent = mc.vision_ai_enabled === true ? "AI 辅助已开启" : "全量 OCR";
+  setC("chkShadowContinueOnTimeout", mc.shadow_continue_on_timeout !== false);
+  setC("chkAutoRestartOnStall", mc.auto_restart_on_stall !== false);
   setC("chkAutoSellMuelsyse", mc.auto_sell_muelsyse === true);
   setC("chkAutoPickReward", mc.auto_pick_reward !== false);
   setC("chkAutoPickStrategy", mc.auto_pick_strategy !== false);
@@ -1257,16 +1262,7 @@ function applyManualPreferences(mc) {
   setC("chkDeferPlacement", mc.defer_placement_after_econ !== false);
   window.ReadyReview?.sync(mc);
   window.CoopEmotes?.sync(mc);
-  const simLevel = byId("selBattleSimLevel");
-  if (simLevel) {
-    const level = mc.battle_sim_level || "auto";
-    const disabled = mc.battle_sim_rerank === false;
-    if (simLevel.value !== level || simLevel.disabled !== disabled) {
-      simLevel.value = level;
-      simLevel.disabled = disabled;
-      syncCustomSelect(simLevel);
-    }
-  }
+  syncThinkingLevel(mc.battle_sim_level, mc.battle_sim_rerank !== false);
   syncPlacementPreference(mc.battle_sim_preference, mc.battle_sim_rerank !== false);
   setC("chkBoardVerifyHighRisk", mc.board_verify_mode === "high_risk");
   const inp = byId("inpEquipPriority");
@@ -1438,7 +1434,7 @@ async function pollStatus() {
     const dot = byId("statusDot");
     if (dot) dot.className = "dot" + (coopNotice ? " warning" : running ? " running" : stopping ? " stopping" : "");
     const stTxt = byId("statusText");
-    if (stTxt) stTxt.textContent = coopNotice ? phase : running ? "运行中" : (stopping ? "停止中…" : "待命中");
+    if (stTxt) stTxt.textContent = d.restarting ? "等待重启…" : coopNotice ? phase : running ? "运行中" : (stopping ? "停止中…" : "待命中");
     const cacheEl = byId("cacheSizeTxt");
     if (cacheEl && d.cache_mb !== undefined && d.cache_mb !== null) {
       cacheEl.textContent = `${Number(d.cache_mb).toFixed(1)}\u00a0MB`;

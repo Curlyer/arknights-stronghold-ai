@@ -1,7 +1,9 @@
 """缪尔赛思买后即卖。抓包核对新增实体，纯识图核对新增格和详情。"""
 from __future__ import annotations
 
-from .packet_receipts import operator_ids, sale_entity
+import time
+
+from .packet_receipts import PendingReceipt, _free_page, _full_frame, _ordinary, operator_ids, sale_entity
 
 MUELSYSE = "缪尔赛思"
 STAND_IN = "郁金香"
@@ -76,6 +78,120 @@ def packet_target(purchase, state) -> tuple[int, str, int] | None:
             or uid in purchase.bench_entity_ids.values() or uid in purchase.overflow_before):
         return None
     return slot, name, uid
+
+
+class ManualOffer:
+    """只跟踪一次满员复核。306 腾位、354 领取均按各自刚应用后的快照核对。"""
+
+    def __init__(self, before, slot):
+        self.before = before
+        self.slot = slot
+        self.purchase = self.after = self.target = None
+        self.vacancy = None
+        self.confirmed_at = None
+
+    @staticmethod
+    def allowed(control):
+        return (control.get("auto_sell_muelsyse") is True and enabled(control)
+                and not control.get("pause_before_ready"))
+
+    @classmethod
+    def start(cls, before, control):
+        if (not before.trade_mode or not before.seat or not before.round or not before.promo
+                or not cls.allowed(control) or not _free_page(before.shop) or type(before.money) is not int
+                or set(before.bench) != set(range(10)) or before.equip_entity_ids.keys() != before.bag.keys()
+                or before.bench_entity_ids.keys() != before.bench.keys()
+                or before.board_entity_ids.keys() != before.board.keys()):
+            return None
+        operators = operator_ids(before.bench, before.bench_entity_ids, before.board, before.board_entity_ids)
+        gear = list(before.equip_entity_ids.values())
+        if (operators is None or any(type(uid) is not int or uid <= 0 for uid in gear)
+                or len(set(gear)) != len(gear) or operators.intersection(gear)):
+            return None
+        for slot, card in before.shop.items():
+            if card["name"] == MUELSYSE and matches(MUELSYSE, card) and _ordinary(card):
+                return cls(before, slot)
+        return None
+
+    def observe(self, event, state):
+        p = event.payload or {}
+        r = self.purchase or self.before
+        if (r.interrupted(state) or state.mode_id != r.mode_id or state.is_spectating
+                or not state.is_rest_phase or not state.roster_known or state.level != r.level
+                or state.decision_active or state.yielding_after_cancel or p.get("restored_from_cache")
+                or p.get("error") or p.get("ok") is False or p.get("success") is False):
+            return False
+        # 长时间手动选择期间可有 310 心跳，不允许借状态包拼库存。
+        if event.kind == "round_sync" and p.get("source_msg") == 310:
+            return (p.get("seat", r.seat) == p.get("my_seat", r.seat) == r.seat
+                    and p.get("view_seat") in (None, r.seat) and p.get("round_num", r.round) == r.round
+                    and p.get("mode_id", r.mode_id) == r.mode_id and p.get("level", r.level) == r.level
+                    and state.in_promo_pick == (self.after is None) and p.get("is_rest_phase") is not False
+                    and not any(k in p for k in ("units", "bench", "equip_bag", "shop_cards", "money",
+                                                "free_refreshes", "frozen", "overflow_bench"))
+                    and not any(p.get(k) for k in ("is_ready", "is_battle", "is_decision_phase",
+                                                   "is_spectating", "unknown_ids", "incremental")))
+        if self.after is not None or p.get("mode_id") != r.mode_id or not _full_frame(r, event, state):
+            return False
+        if self.purchase is None:
+            vacated = r.bench.keys() - state.bench_units.keys()
+            if (not state.in_promo_pick or state.money != r.money + 1 or r.shop != state.shop_cards
+                    or r.board != state.board_units or r.board_entity_ids != state.board_entity_ids
+                    or len(vacated) != 1):
+                return False
+            pos, = vacated
+            if (not _ordinary(r.bench[pos]) or state.bench_units != {i: u for i, u in r.bench.items() if i != pos}
+                    or state.bench_entity_ids != {i: u for i, u in r.bench_entity_ids.items() if i != pos}):
+                return False
+            self.vacancy = pos
+            self.purchase = PendingReceipt(state, "buy", slot=self.slot)
+            return True
+
+        # 召唤物可引用本体编号；仅对本次新实体要求原始库存中唯一，且未复用卖出的编号。
+        if (state.in_promo_pick or state.money != r.money or p.get("action") not in ("buy", "receipt")
+                or p.get("incremental") is not False
+                or type(p.get("ack_seq")) is not int or p["ack_seq"] <= r.shop_ack_floor
+                or not state.shop_cards or not all(c["price"] > 0 for c in state.shop_cards.values())):
+            return False
+        target = packet_target(r, state)
+        if not target or target[0] != self.vacancy or target[2] in self.before.bench_entity_ids.values():
+            return False
+        pos, _, uid = target
+        if r.inventory_id(event, "bench", pos, state.bench_units[pos]) != uid:
+            return False
+        self.confirmed_at = time.monotonic()
+        self.target = target
+        self.after = PendingReceipt(state, "buy")
+        return True
+
+    def current(self, state):
+        from .packet_ocr_review import shop_snapshot_current
+
+        return (self.after is not None and time.monotonic() - self.confirmed_at <= 8.
+                and self.after.mode_id == state.mode_id
+                and shop_snapshot_current(self.after, state) and self.after.summons == state.summon_board_cells
+                and self.after.equip_entity_ids == state.equip_entity_ids
+                and packet_target(self.purchase, state) == self.target)
+
+    def sale_confirmed(self, event, state, prev_seq):
+        """卖出后必须回到领取前的九格阵容，保留原有同名干员及其实体编号。"""
+        if event is None or event.seq <= prev_seq:
+            return False
+        p, r = event.payload, self.purchase
+        return (p.get("seat") == p.get("my_seat") == r.seat and p.get("round_num") == r.round
+                and p.get("inventory_observed") is True and p.get("roster_known") is True
+                and not p.get("incremental") and not p.get("unknown_ids") and not p.get("restored_from_cache")
+                and isinstance(p.get("bench"), list) and len(p["bench"]) == len(r.bench)
+                and all(isinstance(u, dict) and type(u.get("slot")) is int
+                        and u.get("entity_id") == r.bench_entity_ids.get(u["slot"]) for u in p["bench"])
+                and {u["slot"] for u in p["bench"]} == r.bench.keys()
+                and not r.interrupted(state) and state.mode_id == r.mode_id
+                and not state.is_spectating and not state.decision_active and not state.in_promo_pick
+                and state.money == p.get("money") == r.money + 1
+                and state.bench_units == r.bench and state.bench_entity_ids == r.bench_entity_ids
+                and state.board_units == r.board and state.board_entity_ids == r.board_entity_ids
+                and state.equip_bag == r.bag and state.equip_entity_ids == r.equip_entity_ids
+                and state.summon_board_cells == r.summons and not state.overflow_entity_ids)
 
 
 def label(slot: int, name: str) -> str:

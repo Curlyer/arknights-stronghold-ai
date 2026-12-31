@@ -30,6 +30,7 @@ def identified(name, **extra):
 
 
 def test_field_verification_keeps_conflicts_and_manual_state(core):
+    core.vision.vision_ai_enabled = True
     core.vision._vision_ai = NS(
         field_ready=True,
         recognize_board=lambda *a, **kw: [
@@ -57,6 +58,7 @@ def test_field_verification_keeps_conflicts_and_manual_state(core):
 
 
 def test_equipment_only_fills_visible_unlocked_unknowns(core, monkeypatch):
+    core.vision.vision_ai_enabled = True
     rows = [
         dict(slot=s, name="维式重锤", occupied=True, p_empty=.01, gold=True,
              confidence=.65 if s == 1 else .995, gold_confidence=.51 if s == 2 else .97)

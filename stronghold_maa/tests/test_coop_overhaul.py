@@ -893,7 +893,10 @@ class TestCoopTimingsPipelineAndSoloProtection(unittest.TestCase):
 
         for disabled_node in COOP_DISABLED_PIPELINE_NODES:
             self.assertEqual(coop_ovr[disabled_node]["enabled"], False)
-            self.assertNotIn(disabled_node, solo_ovr)
+            if disabled_node == "Stronghold_FlowEnterSoloSim":
+                self.assertEqual(solo_ovr[disabled_node], {"roi": [-184, 631, 170, 75]})
+            else:
+                self.assertNotIn(disabled_node, solo_ovr)
 
         for node_name, expected_ms in COOP_PIPELINE_POST_DELAYS_MS.items():
             self.assertEqual(coop_ovr[node_name]["post_delay"], expected_ms)
@@ -932,7 +935,10 @@ class TestCoopTimingsPipelineAndSoloProtection(unittest.TestCase):
     def test_alphaark_pick_reward_supports_six_coop_options_and_filters_grayed(self) -> None:
         from agent.alphaark_policy import AlphaArkBrain
 
-        choices = json.loads((ROOT / "models" / "alphaark" / "data" / "choices.json").read_text("utf-8"))
+        from agent.model_catalog import shared_data
+
+        data = shared_data(ROOT / "models", "choices.json", "items.json")
+        choices = json.loads((data / "choices.json").read_text("utf-8"))
         bounties = choices["cards"]["bounty"][:6]
         self.assertEqual(len(bounties), 6)
 

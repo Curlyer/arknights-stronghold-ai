@@ -392,7 +392,7 @@ def mount(root: Path, spec: dict | None, *, candidate: tuple[str, Path] | None =
     if not swaps:
         yield root
         return
-    with tempfile.TemporaryDirectory(prefix="stronghold-weight-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="stronghold-weight-", ignore_cleanup_errors=True) as tmp:
         view = Path(tmp)
         # Restrict the view to the data actually consumed by the built-in adapters.
         manifest = json.loads((root / "manifest.json").read_bytes())["sha256"]

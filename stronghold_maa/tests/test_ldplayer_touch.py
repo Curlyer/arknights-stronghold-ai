@@ -44,7 +44,7 @@ def test_deploy_and_aim_preserve_all_steps_and_holds(clock, method):
     ctrl = controller(method)
     actor = NativeMaaActions(ctrl, Mock(), 1280, 720)
     # 第二步比预定的 60ms 更慢，下一步仍要留足时间。
-    latencies = iter([0.01, 0.08] + [0.01] * 9)
+    latencies = iter([0.01, 0.08] + [0.01] * 11)
 
     def wait_move():
         clock.now += next(latencies)
@@ -54,11 +54,11 @@ def test_deploy_and_aim_preserve_all_steps_and_holds(clock, method):
     actor.deploy_and_aim_on_tile(ORIGIN, TILE, AIM)
     assert ctrl.post_touch_down.call_args_list == [call(10, 20), call(70, 80)]
     assert ctrl.post_touch_move.call_args_list == (
-        [call(x, x + 10) for x in range(20, 71, 10)] + [call(x, 80) for x in range(80, 121, 10)]
+        [call(x, x + 10) for x in range(20, 71, 10)] + [call(x, 80) for x in (77, 84, 91, 99, 106, 113, 120)]
     )
     assert ctrl.post_touch_up.call_count == 2
     assert clock.sleeps == pytest.approx(
-        [0.110] + [0.050] * 5 + [0.140, 0.300, 0.080] + [0.042] * 5 + [0.100]
+        [0.110] + [0.050] * 5 + [0.140, 0.300, 0.080] + [0.260 / 7 - 0.010] * 7 + [0.100]
     )
     ctrl.post_swipe.assert_not_called()
 

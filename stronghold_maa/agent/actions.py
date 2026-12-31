@@ -22,8 +22,13 @@ from typing import Any, Callable, ContextManager, Iterable
 from .geometry import PixelPoint, StrongholdGeometry
 
 # Windows Virtual-Key Codes（MaaFramework Win32 / 支持键位的模拟器原生兼容）
+# 实机核对最新版 PC 快捷键表：刷新=D、冻结=S、升级=G、调度中心=A、准备就绪=C、出售=X、查看敌人=W
+VK_A = 0x41
+VK_C = 0x43
 VK_D = 0x44
+VK_G = 0x47
 VK_S = 0x53
+VK_W = 0x57
 VK_X = 0x58
 
 
@@ -31,7 +36,7 @@ VK_X = 0x58
 class ActionTimings:
     """可调动画与防断触时序配置（单位：毫秒，参考 MaaAutoReverse advanced_config.json）。"""
 
-    double_click_interval_ms: int = 45
+    double_click_interval_ms: int = 120
     sell_click_wait_ms: int = 40
     key_hold_ms: int = 50
     post_buy_wait_ms: int = 380
@@ -44,8 +49,8 @@ class ActionTimings:
 
 # 联机紧凑时序：仅在联机模式启用，缩短轮询与动作间等待，同时保留完整买卖回执校验与防重买防误卖安全护栏
 COOP_ACTION_TIMINGS = ActionTimings(
-    double_click_interval_ms=35,
-    sell_click_wait_ms=30,
+    double_click_interval_ms=100,
+    sell_click_wait_ms=120,
     key_hold_ms=40,
     refresh_key_hold_ms=85,
     post_buy_wait_ms=220,
@@ -213,6 +218,7 @@ class NativeMaaActions:
         steps: int = 6,
         label: str = "",
         via: PixelPoint | None = None,
+        aiming: bool = False,
     ) -> None:
         """
         1:1 复刻原版 ActionCompiler 黄金三段式拖拽手感（按下停顿 → 平滑插值拖动 → 落点吸附停顿 → 松手）：
@@ -220,6 +226,11 @@ class NativeMaaActions:
           - 默认 steps=6 在保证拖拽丝滑的同时大幅降低 MuMu IPC 同步调用频次，防止模拟器掉帧卡顿；
           - 增强触控与雷电精细模式逐步核对结果。原生 ADB 只提交一次整段滑动。
         """
+        if self.is_win32_background:
+            # 后台消息队列按帧消费，轮盘和实体拖拽使用不同下限；不缩短调用方的长拖动。
+            start, move, end, count = (105, 270, 110, 9) if aiming else (155, 390, 160, 12)
+            hold_start_ms, move_ms = max(hold_start_ms, start), max(move_ms, move)
+            hold_end_ms, steps = max(hold_end_ms, end), max(steps, count)
         self.history.append(
             RecordedGesture(
                 "swipe",
@@ -319,13 +330,13 @@ class NativeMaaActions:
         aim_move_ms: int = 260,
         hold_end_ms: int = 100,
         drag_steps: int = 6,
-        aim_steps: int = 5,
+        aim_steps: int = 7,
         label: str = "",
     ) -> None:
         """
         1:1 对齐明日方舟卫戍协议（ActionCompiler.cs）实机部署手感：
           1. 整备区按下停顿抓起 → 拖到 2.5D 透视目标格心 target → 悬停吸附 → 松手落格（弹出四方向轮盘！）；
-          2. 等待 240ms 让四方向轮盘在模拟器高负载下也能完全展开，再从 target 原地按下（绝不找屏幕中心！）沿 2.5D 方向滑足 140–150px@720p 至 aim_end 松手锁朝向！
+          2. 等待轮盘展开后从目标格心按下，沿几何校准后的方向滑过白色菱形再松手。
         """
         self.drag_with_hold(
             origin,
@@ -336,7 +347,7 @@ class NativeMaaActions:
             steps=drag_steps,
             label=f"落格:{label}",
         )
-        self._sleep(between_ms)
+        self._sleep(max(between_ms, 350) if self.is_win32_background else between_ms)
         self.aim_on_tile(
             target,
             aim_end,
@@ -352,10 +363,10 @@ class NativeMaaActions:
         target: PixelPoint,
         aim_end: PixelPoint,
         *,
-        hold_start_ms: int = 60,
-        move_ms: int = 200,
+        hold_start_ms: int = 80,
+        move_ms: int = 235,
         hold_end_ms: int = 90,
-        steps: int = 5,
+        steps: int = 7,
         label: str = "",
     ) -> None:
         """在目标格心原地起手沿 2.5D 方向滑出定朝向（也用于检测到仍停留在选朝向/拖拽至此售出态时的补滑脱困）。"""
@@ -366,6 +377,7 @@ class NativeMaaActions:
             move_ms=move_ms,
             hold_end_ms=hold_end_ms,
             steps=steps,
+            aiming=True,
             label=f"原地定朝向:{label}",
         )
 
@@ -392,6 +404,8 @@ class NativeMaaActions:
                     j1 = self.ctrl.post_key_down(vk_code)
                     if j1 is not None and hasattr(j1, "wait"):
                         j1.wait()
+                    if j1 is not None and getattr(j1, "succeeded", None) is False:
+                        return False
                     key_down_sent = True
                     time.sleep(hold_ms / 1000.0)
                 finally:
@@ -408,6 +422,8 @@ class NativeMaaActions:
                 job = self.ctrl.post_click_key(vk_code)
                 if job is not None and hasattr(job, "wait"):
                     job.wait()
+                if job is not None and getattr(job, "succeeded", None) is False:
+                    return False
                 return True
         except Exception:
             self._hotkeys_supported = False
@@ -418,11 +434,17 @@ class NativeMaaActions:
     # ── 高阶卫戍动作 ────────────────────────────────────────────────────────────
     def ensure_shop_open(self, shop_expanded: bool) -> None:
         if not shop_expanded:
+            if self.prefer_hotkeys and self.press_key(VK_A, "A", "快捷键展开调度中心"):
+                self._sleep(360)
+                return
             self.click(self.geo.open_or_close_shop_btn(self.w, self.h, self.k), "展开商店")
             self._sleep(360)
 
     def ensure_shop_closed(self, shop_expanded: bool) -> None:
         if shop_expanded:
+            if self.prefer_hotkeys and self.press_key(VK_A, "A", "快捷键收起调度中心"):
+                self._sleep(420)
+                return
             self.click(self.geo.open_or_close_shop_btn(self.w, self.h, self.k), "收起商店")
             self._sleep(420)
 
@@ -510,6 +532,8 @@ class NativeMaaActions:
             if confirm_wait_ms is not None
             else (max(self.timings.double_click_interval_ms, 180) if confirm_point is not None else self.timings.double_click_interval_ms)
         )
+        if self.is_win32_background:
+            wait_ms = max(wait_ms, 220 if confirm_point is not None else 180)
         self._sleep(wait_ms)
         c_pt = PixelPoint(*confirm_point) if confirm_point is not None else pt
         self.click(c_pt, f"确认购买卡位{slot}:{card_name}")
@@ -535,14 +559,15 @@ class NativeMaaActions:
         self._sleep(450)
 
     def refresh_shop(self, *, shop_expanded: bool, button_center: tuple[int, int] | None = None,
-                     force_pointer: bool = False) -> None:
+                     force_pointer: bool = False) -> str:
         self.ensure_shop_open(shop_expanded)
         if not force_pointer and self.prefer_hotkeys and self.press_key(VK_D, "D", "快捷键刷新商店"):
             self._sleep(self.timings.post_refresh_wait_ms)
-            return
+            return "hotkey"
         pt = PixelPoint(*button_center) if button_center else self.geo.refresh_btn(self.w, self.h, self.k)
         self.click(pt, "刷新商店")
         self._sleep(self.timings.post_refresh_wait_ms)
+        return "pointer"
 
     def toggle_freeze(self, *, shop_expanded: bool, button_center: tuple[int, int] | None = None) -> None:
         self.ensure_shop_open(shop_expanded)
@@ -817,7 +842,7 @@ class NativeMaaActions:
             label=f"前压移动{unit_name}({from_col},{from_row})->({to_col},{to_row})",
             via=via,
         )
-        self._sleep(260)
+        self._sleep(330 if self.is_win32_background else 260)
 
     def reposition_board_unit(
         self,
@@ -888,6 +913,9 @@ class NativeMaaActions:
         self._sleep(self.timings.post_sell_wait_ms)
 
     def click_ready(self) -> None:
+        if self.prefer_hotkeys and self.press_key(VK_C, "C", "快捷键准备就绪"):
+            self._sleep(600)
+            return
         self.click(self.geo.ready_btn(self.w, self.h, self.k), "点击准备就绪")
         self._sleep(600)
 

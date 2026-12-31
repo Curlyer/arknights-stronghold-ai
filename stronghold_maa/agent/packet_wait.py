@@ -26,6 +26,31 @@ def _inventory(event, state) -> bool:
             and all(isinstance(p.get(k), list) for k in ("bench", "units", "equip_bag", "shop_cards")))
 
 
+def shadow_sync(event, state):
+    """本席新回执或完整库存才可结束推演。忽略缓存、队友、预览和残包。"""
+    p = event.payload or {}
+    msg = p.get("source_msg")
+    seat = state.my_seat
+    if (event.seq <= state.last_seq or msg == 327 or p.get("restored_from_cache")
+            or p.get("seat", None if state.is_coop_mode else seat) != seat
+            or p.get("my_seat", seat) != seat or p.get("view_seat") not in (None, seat)
+            or p.get("round_num", state.round_num) != state.round_num
+            or p.get("mode_id", state.mode_id) != state.mode_id):
+        return False
+    if p.get("layout_observed") is False or p.get("ok") is False or p.get("success") is False:
+        return False
+    if msg not in (306, 354):
+        return (event.kind == "action_ack" and bool(p.get("action") or p.get("acked_action") or p.get("ack_seq"))
+                and not p.get("error") and not p.get("incremental"))
+    if msg == 354 and "ack_seq" in p and (type(p["ack_seq"]) is not int or p["ack_seq"] <= state.shop_ack_seq):
+        return False
+    return (event.kind in ("round_sync", "action_ack") and not p.get("incremental")
+            and not p.get("unknown_ids") and not p.get("error") and p.get("ok") is not False
+            and p.get("success") is not False and p.get("inventory_observed", True) is True
+            and p.get("roster_known", True) is True and type(p.get("money")) is int
+            and all(isinstance(p.get(k), list) for k in ("units", "bench", "equip_bag", "shop_cards")))
+
+
 def complete_shelf(payload: dict, state) -> bool:
     """核对原始卡位，避免字典归一化把重复、缺失和未识别的槽位掩盖掉。"""
     capacity = payload.get("shop_capacity")
@@ -107,11 +132,82 @@ def full_snapshot(event: PacketEvent) -> bool:
             and not p.get("incremental"))
 
 
+def beacon_arrived(r, event, state):
+    """信标消耗原实体。只接受完整二选一，或本人 354 已领取且恢复交易前货架。"""
+    from .packet_receipts import _ordinary, _rule_name
+
+    p = event.payload
+    if (not r.beacon_pool or r.rejected or r.promo or r.gear_overflow or r.interrupted(state)
+            or not state.is_coop_mode or not r.seat or not r.round or not r.level
+            or state.mode_id != r.mode_id or p.get("mode_id", r.mode_id) != r.mode_id
+            or p.get("seat") != r.seat or p.get("my_seat") != r.seat or p.get("view_seat") not in (None, r.seat)
+            or not state.is_rest_phase or not state.roster_known or state.is_spectating or state.decision_active
+            or state.is_question_round or state.overflow_bench or state.summon_board_cells != r.summons
+            or event.seq <= r.before_seq or event.seq != state.last_seq or r.stale_shop_ack(event)
+            or not _inventory(event, state) or not full_snapshot(event) or state.level != r.level
+            or (p.get("source_msg") == 354 and p["ack_seq"] != state.shop_ack_seq)
+            or type(r.money) is not int or r.money != state.money or state.free_refreshes != r.free
+            or p.get("success") is False or p.get("ok") is False
+            or any(p.get(k) for k in ("duplicate_ack", "restored_from_cache", "is_battle", "is_ready",
+                    "is_decision_phase", "is_question_round", "is_spectating", "unknown_ids", "error", "overflow_bench"))
+            or not _identified_inventory(event, state, allow_summons=True)):
+        return False
+    old = {**r.board, **r.bench}
+    now = {**state.board_units, **state.bench_units}
+    old_ids = {**r.board_entity_ids, **r.bench_entity_ids}
+    new_ids = {**state.board_entity_ids, **state.bench_entity_ids}
+    target = r.recipient
+    item = r.bag[r.slot]
+    previous = [*old_ids.values(), *r.equip_entity_ids.values()]
+    if (target not in old or old[target].get("is_stand_in") or old[target].get("is_summon")
+            or old[target].get("equips") or old[target].get("equip_items") or old[target].get("uncertain")
+            or item.get("elite") or item.get("uncertain") or old_ids.keys() != old.keys()
+            or r.equip_entity_ids.keys() != r.bag.keys() or len(set(previous)) != len(previous)
+            or any(type(i) is not int or i <= 0 for i in previous)
+            or state.equip_bag != {i: x for i, x in r.bag.items() if i != r.slot}
+            or state.equip_entity_ids != {i: x for i, x in r.equip_entity_ids.items() if i != r.slot}
+            or any(now.get(i) != x or new_ids.get(i) != old_ids[i] for i, x in old.items() if i != target)):
+        return False
+    added = now.keys() - (old.keys() - {target})
+    shop = state.shop_cards
+    rows = p["shop_cards"]
+    if (not rows or len(rows) != len(shop) or any(not isinstance(c, dict) or type(c.get("slot")) is not int
+            or c["slot"] not in shop or c.get("uncertain") or c.get("removed") or type(c.get("price")) is not int
+            or any(c.get(k) != shop[c["slot"]].get(k) for k in ("name", "kind", "price")) for c in rows)
+            or len({c["slot"] for c in rows}) != len(rows)):
+        return False
+    if not added:
+        # 协议的通用免费标志只覆盖三张牌。二选一必须另核销毁和阶级。
+        if (set(shop) != {4, 5} or len({c["name"] for c in rows}) != 2
+                or any(c.get("locked") or c.get("bought") or c.get("elite") or c["price"] != 0
+                       or c["kind"] != "operator" or _rule_name(c) not in r.beacon_pool for c in rows)):
+            return False
+        r.beacon_offer = {i: _rule_name(c) for i, c in shop.items()}
+        state.in_promo_pick = True
+        return True
+    if (len(added) != 1 or p.get("source_msg") != 354 or state.in_promo_pick or state.frozen != r.frozen
+            or shop != r.shop or not any(not c["bought"] and (c["price"] or 0) > 0 for c in shop.values())):
+        return False
+    pos = added.pop()
+    unit = now[pos]
+    chosen = _rule_name(unit)
+    if r.beacon_offer:
+        if chosen not in r.beacon_offer.values():
+            return False
+        if p.get("action") in ("buy", "offer") and p.get("slot") is not None:
+            if r.beacon_offer.get(p["slot"]) != chosen:
+                return False
+    return (type(pos) is int and 0 <= pos < 10 and new_ids[pos] not in previous
+            and _ordinary(unit) and chosen in r.beacon_pool)
+
+
 def original_effect(r: PendingReceipt, event: PacketEvent, state: PacketMatchState, vision=None) -> bool:
     """Use the same evidence for both a prompt reply and a late one."""
     if r.kind == "refresh":
         return _refresh_settled(r, event, state)
     if r.kind == "equip":
+        if r.is_beacon:
+            return beacon_arrived(r, event, state)
         return equip_arrived(r, state, vision)
     return True
 
@@ -161,7 +257,8 @@ def _uncharged_roll(r, event, state) -> bool:
             or not state.is_rest_phase or state.in_promo_pick or p.get("action") not in (None, "", "refresh")
             or event.seq <= r.refresh_seq or event.seq != state.last_seq or r.seat is None
             or p.get("seat") != r.seat or p.get("my_seat") != r.seat
-            or p.get("view_seat") not in (None, r.seat) or not r.mode_id or p.get("mode_id") != r.mode_id
+            or p.get("view_seat") not in (None, r.seat)
+            or p.get("mode_id", r.mode_id) != r.mode_id or state.mode_id != r.mode_id
             or not state.roster_known or not r.refresh_origin_matches(state)
             or p.get("is_rest_phase") is not True or p.get("frozen") is not False or r.frozen is True
             or any(p.get(key) for key in ("restored_from_cache", "is_spectating", "is_decision_phase",
@@ -216,22 +313,27 @@ def _known_cards(p, state) -> bool:
     return True
 
 
-def _superseded_shop_request(r, event, state) -> bool:
-    """A new personal ledger can invalidate an old request without proving its success."""
+def _current_shop_inventory(event, state, mode, *, trail=None) -> bool:
+    """Validate remaining slots against the last personal inventory and its verified tail."""
     p = event.payload
-    if (r is None or r.kind not in ("buy", "refresh", "upgrade", "freeze") or r.promo
-            or not r.mode_id or p.get("mode_id") != r.mode_id or state.in_promo_pick
+    through = trail.validated_through if trail is not None and event is trail.snapshot else 0
+    if (p.get("mode_id", mode) != mode or state.mode_id != mode or state.in_promo_pick
             or p.get("in_promo_pick") is not False or state.is_question_round
-            # 306 carries the inventory but omits the client drawer position.
+            # 306 can omit the client drawer position.
             or p.get("shop_expanded") is False or p.get("frozen") is not state.frozen
             or type(state.frozen) is not bool or not (0 <= state.money and 1 <= state.level <= 6)
-            or event.seq != state.last_seq or p.get("shop_capacity") != state.shop_capacity
+            or max(event.seq, through) != state.last_seq or p.get("shop_capacity") != state.shop_capacity
             or state.shop_capacity not in (4, 5, 6) or state.overflow_bench or state.summon_board_cells):
         return False
-    # Purchased cards may be absent. Validate every remaining slot and every entity,
-    # including the raw list lengths so normalization cannot hide duplicates.
-    if not _identified_inventory(event, state) or not _known_cards(p, state):
+    return _identified_inventory(event, state) and _known_cards(p, state)
+
+
+def _superseded_shop_request(r, event, state, *, trail=None) -> bool:
+    """A new personal ledger can invalidate an old request without proving its success."""
+    if (r is None or r.kind not in ("buy", "refresh", "upgrade", "freeze") or r.promo
+            or not _current_shop_inventory(event, state, r.mode_id, trail=trail)):
         return False
+    p = event.payload
     if r.kind == "buy":
         old = r.shop.get(r.slot, {})
         price = old.get("price")
@@ -454,12 +556,28 @@ class ReceiptWait:
             return False
         return not self.reconnect_count or now >= self.last_reconnect_mono + 2.0
 
+    def finish_due(self, state: PacketMatchState, now: float) -> bool:
+        """Only the decision thread may trade a stalled receipt for a ready-only turn."""
+        if self.expired(state) or self.confirmed or self.resynced:
+            return False
+        from .coop_support import COOP_SKIP_REPOSITION_REMAINING_SEC
+
+        prep = state.current_prep
+        if prep and prep.known_start:
+            remaining = prep.status(now, is_alphaark=True)["remaining_sec"]
+            if remaining <= COOP_SKIP_REPOSITION_REMAINING_SEC:
+                return True
+        # Normally reconnect at +3 and +5. Give a slow second restart its full
+        # grace period as well. No restart support must not imply infinite wait.
+        return ((self.reconnect_count >= 2 or self.reconnect_disabled or self.require_next_turn)
+                and now >= max(self.started_mono + 8., self.last_reconnect_mono + 3.))
+
     @classmethod
     def begin(cls, state, receipt=None, choice=None):
         return cls((state.match_epoch, state.round_num, state.my_seat), state.mode_id,
                    state.last_seq, receipt, choice, ack_floor=getattr(state, "shop_ack_seq", 0))
 
-    def accept_exhausted_wallet(self, event, state) -> bool:
+    def accept_exhausted_wallet(self, event, state, *, trail=None) -> bool:
         """A complete post-input inventory may have arrived before the timeout.
 
         Do not wait for a second packet from an idle game if the previous paid
@@ -468,7 +586,7 @@ class ReceiptWait:
         r = self.receipt
         if (not r or r.kind != "buy" or r.promo or r.rejected or r.interrupted(state)
                 or state.money != 0 or type(r.money) is not int or r.money <= 0
-                or not event or event.seq <= r.before_seq or event.seq != self.after_seq
+                or not event or event.seq <= r.before_seq or state.last_seq != self.after_seq
                 or r.stale_shop_ack(event) or not _inventory(event, state)):
             return False
         p = event.payload
@@ -478,7 +596,7 @@ class ReceiptWait:
                 or any(p.get(k) for k in ("restored_from_cache", "unknown_ids", "error", "is_spectating",
                                           "is_ready", "is_battle", "is_decision_phase"))):
             return False
-        self.resynced = _superseded_shop_request(r, event, state)
+        self.resynced = _superseded_shop_request(r, event, state, trail=trail)
         return self.resynced
 
     def accept_superseded_drag(self, event, state, *, trail=None) -> bool:
@@ -584,8 +702,19 @@ class ReceiptWait:
         if not _inventory(event, state):
             return
         if r is None:
-            # No input was sent. A new complete snapshot is sufficient for a fresh decision.
+            # A manual buy can supersede a sale without crediting a model action.
             self.confirmed = event.kind == "round_sync"
+            if (event.kind == "action_ack" and self.choice is None and state.is_coop_mode
+                    and self.mode and p.get("mode_id") == self.mode and state.is_rest_phase
+                    and p.get("action") == "buy" and self.ack_floor < p["ack_seq"] == state.shop_ack_seq
+                    and p.get("shop_expanded") is True and _current_shop_inventory(event, state, self.mode)):
+                self.resynced = all(
+                    c.get("kind") in ("operator", "equipment")
+                    and all(state.shop_cards[c["slot"]].get(k) == c[k] for k in ("price", "kind"))
+                    for c in p["shop_cards"])
+                if self.resynced:
+                    # Reject late duplicates before they can roll back this manual inventory.
+                    self.ack_floor = p["ack_seq"]
             return
         if r.interrupted(state) or (r.rejected and not (r.kind == "refresh" and r.refresh_retry_sent)):
             return

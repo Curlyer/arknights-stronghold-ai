@@ -450,6 +450,7 @@ from agent.launch_policy import (  # noqa: E402
     resolve_data_dir,
 )
 from agent.coop_emotes import EVENTS as EMOTE_EVENTS, emote_settings
+from agent.live_restart import SWITCHES, LiveWatch, enabled as restart_enabled, cooldown
 from agent.manual_control import manual_settings, pause_automation, read_control, unavailable_control
 from agent.alphaark_ready import REVIEW_KEYS, apply_ready_review_patch
 from agent.alphaark_sim_rerank import (
@@ -746,6 +747,9 @@ class StrongholdWebController:
         self._cache_mb: float = 0.0
         self._cache_scan_ts: float = 0.0
         self._job_guard = _WindowsJobGuard()
+        self._live_watch = None
+        self._restart_history = []
+        self._restart_pending = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._log_reader: threading.Thread | None = None
         self._overlay_proc: subprocess.Popen[bytes] | None = None
@@ -1039,6 +1043,12 @@ class StrongholdWebController:
                 if type(patch["block_risky_fallbacks"]) is not bool:
                     return False, "高危动作额外屏蔽开关需要布尔值", self.get_manual_control()
                 st["block_risky_fallbacks"] = patch["block_risky_fallbacks"]
+            switches = {**SWITCHES, "vision_ai_enabled": "AI 辅助识图"}
+            for key, label in switches.items():
+                if key in patch:
+                    if type(patch[key]) is not bool:
+                        return False, f"{label}开关需要布尔值", self.get_manual_control()
+                    st[key] = patch[key]
             if "auto_sell_muelsyse" in patch:
                 if type(patch["auto_sell_muelsyse"]) is not bool:
                     return False, "缪尔赛思买后即卖开关需要布尔值", self.get_manual_control()
@@ -1068,7 +1078,18 @@ class StrongholdWebController:
                 elif isinstance(raw_pri, list):
                     st["equip_priority_ops"] = [str(s).strip() for s in raw_pri if str(s).strip()]
             self._write_manual_control(st)
+            if not restart_enabled(st):
+                if self._restart_pending:
+                    self._restart_pending.cancelled = True
+                    self._live_watch = self._restart_pending = None
+                if self._live_watch:
+                    self._live_watch.reset(time.monotonic())
+                    if self._live_watch.reason:
+                        self._live_watch.cancelled = True
 
+        for key, label in switches.items():
+            if key in patch:
+                self.append_log("info", label + ("已开启" if st[key] else "已关闭"))
         if "paused" in patch:
             self.append_log("warn" if st["paused"] else "ok", "⏸️ 已请求暂停，等待执行器确认" if st["paused"] else "▶️ 已交还 AI 自动托管！")
         elif "pause_before_ready" in patch:
@@ -1330,6 +1351,16 @@ class StrongholdWebController:
                         "ok": False,
                         "error": conn_err or "设备未连接，无法执行坐标点击",
                     }
+                if _kind == "win32":
+                    from agent.device_discovery import pc_window_denies_input
+
+                    info = getattr(maa_ctrl, "info", None)
+                    hwnd_val = int(info.get("hwnd") or 0) if isinstance(info, dict) else 0
+                    if hwnd_val and pc_window_denies_input(hwnd_val):
+                        return False, int(HTTPStatus.SERVICE_UNAVAILABLE), {
+                            "ok": False,
+                            "error": "Windows 拒绝访问游戏窗口（错误 5），请使用管理员入口启动卫戍助手与游戏权限保持一致。",
+                        }
                 dims = self._grab_tap_frame_dims(maa_ctrl)
                 if dims is None:
                     return False, int(HTTPStatus.SERVICE_UNAVAILABLE), {
@@ -1790,7 +1821,7 @@ class StrongholdWebController:
             return entry
         if key == ALPHAARK_V040_ID:
             entry = self._build_alphaark_model_entry(status)
-            entry.update(id=key, name=key, display_name=NATIVE_PROFILES[key].display_name,
+            entry.update(id=key, name=key, display_name=NATIVE_PROFILES[key].display_name, native_prepfin=True,
                          arch_label="AlphaArk · 6 层经济网络 · GenRS5",
                          desc="按对局自动选择单人或联机层数表，支持 999 层观测、备战换人与叠层摆位。",
                          supports_coop=True, supports_solo=True, size_mb=15.9)
@@ -2028,7 +2059,7 @@ class StrongholdWebController:
         entry = self._build_alphaark_model_entry(status)
         if status.get("rain040"):
             from agent.rain040 import TITLE
-            entry.update(id=RAIN_ID, name=RAIN_ID, display_name=TITLE,
+            entry.update(id=RAIN_ID, name=RAIN_ID, display_name=TITLE, native_prepfin=True,
                          arch_label="AlphaArk · 0.4.0 微调 · 6 层经济网络 · GenRS5",
                          desc="幻雨之秋 hs040_r3_it3，使用独立经济权重。与官方 0.4.0 共用摆位、叠层表和引擎。",
                          supports_coop=True, supports_solo=True, size_mb=6.79)
@@ -2601,7 +2632,7 @@ class StrongholdWebController:
 
     def discover_devices(self, *, generic: bool = False, ldplayer9: bool = False) -> dict[str, Any]:
         try:
-            from agent.device_discovery import discover_targets
+            from agent.device_discovery import discover_targets, pc_window_denies_input, pc_window_minimized
 
             # 控制台仅扫描设备，绝不调用 Toolkit.init_option 避免在桌面端进程内长期占用 debug/maafw.log 句柄
             wins, adbs = discover_targets(init_toolkit=False)
@@ -2609,14 +2640,25 @@ class StrongholdWebController:
             if ldplayer9 or generic:
                 adbs, message = ld.scan(adbs) if ldplayer9 else generic_adb.scan(adbs)
                 wins = []
-            win_list = [
-                {
-                    "kind": "win32",
-                    "name": getattr(w, "window_name", "") or "明日方舟 PC 窗口",
-                    "detail": getattr(w, "class_name", "") or "Win32",
-                }
-                for w in wins
-            ]
+            win_list = []
+            for w in wins:
+                raw_hwnd = getattr(w, "hwnd", 0)
+                hwnd_val = int(getattr(raw_hwnd, "value", raw_hwnd) or 0)
+                detail = getattr(w, "class_name", "") or "Win32"
+                notes: list[str] = []
+                if hwnd_val and pc_window_minimized(hwnd_val):
+                    notes.append("窗口已最小化")
+                if hwnd_val and pc_window_denies_input(hwnd_val):
+                    notes.append("需管理员权限")
+                if notes:
+                    detail = f"{detail} · {' / '.join(notes)}"
+                win_list.append(
+                    {
+                        "kind": "win32",
+                        "name": getattr(w, "window_name", "") or "明日方舟 PC 窗口",
+                        "detail": detail,
+                    }
+                )
             adb_list = [
                 {
                     "kind": "adb",
@@ -3056,7 +3098,9 @@ class StrongholdWebController:
             alive = self._proc is not None and self._proc.poll() is None
             if not alive and self._status != "idle":
                 if self._log_reader is not None and self._log_reader.is_alive():
-                    self._status = "stopping"
+                    # 进程已退出、日志尚未排空。保留主动停止标志，不能把 75 当作用户停止。
+                    if not self._live_watch:
+                        self._status = "stopping"
                 else:
                     self._status = "idle"
                     self._proc = None
@@ -3066,7 +3110,8 @@ class StrongholdWebController:
             logs = [x for x in self._logs if x["seq"] > since_seq]
             metrics = dict(self._live_metrics)
             cfg = dict(self._current_cfg)
-            status = self._status
+            restarting = self._restart_pending is not None
+            status = "running" if restarting else self._status
             task_started_at = self._task_started_at if alive else None
             live_packet_status = self._live_packet_status(snap)
             last_seq = self._log_seq
@@ -3075,6 +3120,7 @@ class StrongholdWebController:
         preset_state = self._ensure_preset_store().load_state()
         return {
             "status": status,
+            "restarting": restarting,
             "task_started_at": task_started_at,
             "syncing": syncing,
             "config": cfg,
@@ -3185,7 +3231,62 @@ class StrongholdWebController:
             payload["win32_input"] = win32_input
         return self.start_task(payload)
 
-    def start_task(self, payload: dict[str, Any]) -> tuple[bool, str]:
+    def _watch_process(self, proc, watch):
+        while self._watch_tick(proc, watch):
+            time.sleep(2.)
+
+    def _watch_tick(self, proc, watch):
+        with self._lock:
+            if (self._proc is not proc or self._live_watch is not watch or self._status != "running"
+                    or watch.cancelled or proc.poll() is not None):
+                return False
+            reason = watch.stalled(time.monotonic(), self.get_manual_control())
+            if not reason:
+                return True
+            watch.reason = reason
+            self.append_log("warn", f"[自动重启] {reason}，终止当前实机任务")
+            try:
+                proc.kill()
+            except OSError as exc:
+                watch.reason = ""
+                self.append_log("error", f"停止卡住的实机失败，{exc}")
+                watch.reset(time.monotonic())
+                return True
+            # 只由输出线程 wait、发送 live.stop 和重新启动，避免双重启动。
+            return False
+
+    def _schedule_restart(self, watch):
+        delay = cooldown(self._restart_history, time.monotonic())
+        if delay is None:
+            self._restart_pending = self._live_watch = None
+            self.append_log("error", "[自动重启] 10 分钟内已重启 6 次，停止托管，请检查设备与日志")
+            return
+        self.append_log("warn", f"[自动重启] {delay:.1f} 秒后接回当前对局，保留记忆")
+        threading.Thread(target=self._restart_live, args=(watch, delay), daemon=True).start()
+
+    def _restart_live(self, watch, delay):
+        time.sleep(delay)
+        with self._lock:
+            if self._live_watch is not watch or self._proc is not None or watch.cancelled:
+                return
+            self._restart_pending = None
+            if not restart_enabled(self.get_manual_control()):
+                self._live_watch = None
+                return
+            payload = dict(watch.payload, reset_memory=False)
+            for key in ("auto_next", "farm_badges"):
+                if key in self._current_cfg:
+                    payload[key] = self._current_cfg[key]
+            self._restart_history.append(time.monotonic())
+            try:
+                ok, msg = self.start_task(payload, _restart=True)
+            except Exception as exc:
+                ok, msg = False, type(exc).__name__
+            if not ok:
+                self._live_watch = None
+                self.append_log("error", f"[自动重启] 启动失败，已停止。{msg}")
+
+    def start_task(self, payload: dict[str, Any], *, _restart=False) -> tuple[bool, str]:
         with self._lock:
             if self._model_job["busy"]:
                 return False, "请等待模型库任务完成后再启动"
@@ -3463,6 +3564,8 @@ class StrongholdWebController:
                     mc_reset = self.get_manual_control()
                     if mc_reset.get("control_unavailable"):
                         return False, mc_reset.get("control_error") or "暂时无法读取操作偏好，未启动任务。请稍后重试。"
+                    if _restart and not restart_enabled(mc_reset):
+                        return False, "已暂停或取消自动重启"
                     mc_reset.update(paused=False, pause_confirmed=False, pending_commands=[])
                     mc_reset.pop("match_loop", None)
                     if loop_id:
@@ -3497,6 +3600,9 @@ class StrongholdWebController:
                     self._proc.wait(timeout=5)
                     self._proc = None
                     return False, "未能通过进程管道传递 API 配置，已停止任务"
+            self._restart_pending = None
+            self._live_watch = (LiveWatch(payload, time.monotonic()) if mode in ("single", "auto") and not replay
+                                and (brain != "mcp" or provider == "api") else None)
             self._task_started_at = started_at
             self._status = "running"
             self._current_cfg = {
@@ -3552,6 +3658,8 @@ class StrongholdWebController:
             else:
                 self._log_reader = threading.Thread(target=self._pump_process_output, args=(proc,), daemon=True)
                 self._log_reader.start()
+                if self._live_watch:
+                    threading.Thread(target=self._watch_process, args=(proc, self._live_watch), daemon=True).start()
         return True, "任务已启动"
 
     @staticmethod
@@ -3583,6 +3691,12 @@ class StrongholdWebController:
                 line = _ANSI_COLOUR.sub("", raw.rstrip("\r\n"))
                 if not line or self._is_noisy_mumu_ipc_line(line):
                     continue
+                with self._lock:
+                    if proc is self._proc and self._live_watch:
+                        self._live_watch.output(line, time.monotonic())
+                # 快照摘要仅供看门狗去重，避免在玩家日志里每步都打印一串标识符。
+                if line.startswith("[托管状态] "):
+                    continue
                 if self._device_tag and line.startswith(self._device_tag):
                     with self._lock:
                         if proc is self._proc and self._connected_device is None:
@@ -3605,13 +3719,14 @@ class StrongholdWebController:
                 except OSError:
                     pass
             code = proc.wait()
-            try:
-                from agent.packet_capture import signal_active_live_capture_stop
-
-                signal_active_live_capture_stop(debug_dir=self.debug_dir, wait_timeout=0.5)
-            except Exception:
-                pass
             with self._lock:
+                try:
+                    from agent.packet_capture import signal_active_live_capture_stop
+
+                    if self._proc is proc:
+                        signal_active_live_capture_stop(debug_dir=self.debug_dir, wait_timeout=0.5)
+                except Exception:
+                    pass
                 try:
                     self.append_log("system", f"⏹️ 实机任务已退出（退出码={code}）。")
                     cleanup_debug_cache(self.debug_dir)
@@ -3622,12 +3737,24 @@ class StrongholdWebController:
                     if self._proc is proc:
                         if self._mcp_bridge and self._current_cfg.get("brain") == "mcp":
                             self._mcp_bridge.end()
+                        watch = self._live_watch
                         self._proc = None
                         self._log_reader = None
+                        restarting = (watch and self._status != "stopping"
+                                      and watch.restart(code, self.get_manual_control()))
                         self._status = "idle"
+                        if restarting:
+                            self._restart_pending = watch
+                            self._schedule_restart(watch)
+                        else:
+                            self._live_watch = None
 
     def stop_task(self) -> tuple[bool, str]:
         with self._lock:
+            self._restart_pending = None
+            if self._live_watch:
+                self._live_watch.cancelled = True
+                self._live_watch = None
             proc = self._proc
             if proc is None:
                 self._status = "idle"
@@ -5882,7 +6009,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8765, controller: Strongh
                 return False
             if p.scheme not in ("http", "https"):
                 return False
-            if p.username or p.password:
+            if p.username is not None or p.password is not None:
                 return False
             if not allow_path and ((p.path not in ("", "/")) or p.params or p.query or p.fragment):
                 return False
@@ -5907,11 +6034,18 @@ def create_server(host: str = "127.0.0.1", port: int = 8765, controller: Strongh
             client_ip = str(self.client_address[0] or "") if self.client_address else ""
             if not self._is_loopback_host(client_ip):
                 return False, f"拒绝非本机来源访问（client={client_ip or 'unknown'}）"
+            if any(len(self.headers.get_all(key, [])) > 1
+                   for key in ("Host", "Origin", "Referer", "Sec-Fetch-Site")):
+                return False, "重复的请求来源头"
             raw_host = str(self.headers.get("Host") or "").strip()
+            if not raw_host and self.request_version == "HTTP/1.1":
+                return False, "缺少 Host 头"
             if raw_host:
                 try:
                     hp = urlparse(f"http://{raw_host}")
-                    if not hp.hostname or not self._is_loopback_host(hp.hostname):
+                    if (not hp.hostname or not self._is_loopback_host(hp.hostname)
+                            or hp.username is not None or hp.path or hp.query or hp.fragment
+                            or hp.port not in (None, self.server.server_address[1])):
                         return False, f"非法 Host 头：{raw_host}"
                 except ValueError:
                     return False, f"非法 Host 头：{raw_host}"
@@ -6209,9 +6343,22 @@ def create_server(host: str = "127.0.0.1", port: int = 8765, controller: Strongh
             finally:
                 upload_lock.release()
 
+        # Upload routes validate the origin themselves and drain rejected request
+        # bodies before closing; every other POST is guarded here so a cross-site
+        # form or no-cors fetch cannot trigger side effects without an Origin check.
+        _SELF_GUARDED_POSTS = (
+            "/api/model-library/preview", "/api/model-library/import",
+            "/api/solo20/import", "/api/weights/import",
+        )
+
         def do_POST(self) -> None:
             path = urlparse(self.path).path
             try:
+                if path not in self._SELF_GUARDED_POSTS:
+                    valid, message = self._check_local_origin()
+                    if not valid:
+                        self._send_json({"error": message}, HTTPStatus.FORBIDDEN)
+                        return
                 if path in ("/api/model-library/preview", "/api/model-library/import"):
                     self._model_upload(preview=path.endswith("/preview"))
                     return

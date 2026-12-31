@@ -169,10 +169,14 @@
 
 .sim-toggle { margin-top:13px; }
 .sim-preference { margin:8px 0 0; display:grid; gap:3px; }
-#selBattleSimPreference {
+.sim-preference input[type="range"] {
   width:calc(100% - 16px); margin:2px 8px; height:17px; padding:0;
   accent-color:var(--accent); cursor:pointer;
 }
+.sim-preference[hidden] { display:none; }
+.sim-preference > label { font-size:12px; color:var(--ink-sub); font-weight:600; }
+.thinking-level .sim-marks { grid-template-columns:1fr 2fr 2fr 1fr; margin-inline:8px; }
+.thinking-level .sim-marks button { min-height:24px; }
 .sim-marks { display:grid; grid-template-columns:1fr 1fr 1fr; }
 .sim-marks button {
   color:var(--ink-sub); background:none; border:0; font-size:12px; padding:0 2px 3px;
@@ -180,10 +184,10 @@
 }
 .sim-marks button:first-child { text-align:left; }
 .sim-marks button:last-child { text-align:right; }
-.sim-marks button.chosen, .sim-marks button:hover { color:var(--accent-hi); font-weight:650; }
+.sim-marks button.chosen, .sim-marks button:enabled:hover { color:var(--accent-hi); font-weight:650; }
 .sim-preference:has(input:disabled) { opacity:0.54; }
 .sim-preference :disabled { cursor:default; }
-#simPreferenceNote { color:var(--ink-dim); font-size:11px; min-height:15px; }
+#thinkingNote, #simPreferenceNote { color:var(--ink-dim); font-size:11px; min-height:15px; }
 @media (max-height:760px) {
   .sim-toggle { margin-top:6px; }
   .sim-preference { gap:1px; margin-top:3px; }

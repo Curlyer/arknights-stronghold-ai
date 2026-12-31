@@ -1844,6 +1844,11 @@ class AlphaArkBrain(OnnxStrongholdBrain):
             discount = int(count >= 80) + int(count >= 150)
             base = OP_PRICE_BY_TIER.get(spec.tier)
             if base is not None and discount:
+                # 灰色远见仍会上报历史层数。只有普通干员的协议原价可以否决层数折扣。
+                if (card.is_stand_in is False and card.inspect_status == "confirmed"
+                        and not card.bought and not card.uncertain and card.canonical_name == canonical == card.name
+                        and type(card.price) is int and card.price == base):
+                    return base
                 return max(0, base - discount)
         # 雪域礼赠 only changes the first Kjerag purchase. The live tag
         # distinguishes it from subsequent purchases in the same round.
@@ -3432,7 +3437,15 @@ class AlphaArkBrain(OnnxStrongholdBrain):
                 incremental_field=True,
             )
         started = time.monotonic()
+        options = None
+        if incoming is None and self._uses_v040:
+            from .alphaark_v040 import layout_options, layout_note
+            options, skipped = layout_options(seat.layout_control, q, started)
+            q.update(options)
         reply = self.runner.request("layout", q)
+        if options is not None:
+            reply["prep_note"] = layout_note(options, reply, skipped)
+            reply["prep_simulated"] = options["trial"] or options["search"]
         expected = {incoming} if incoming is not None else {p["uid"] for p in q["board"]}
         occupied = {tuple(p["cell"]) for p in q["board"]} if incoming is not None else set()
         mp = self.env.catalog.maps[q["map"]]

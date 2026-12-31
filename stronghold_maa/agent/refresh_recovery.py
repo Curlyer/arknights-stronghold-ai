@@ -32,7 +32,7 @@ class Shelf:
 def shelf(st, *, require_funds=True) -> Shelf | None:
     """Read only ordinary, fully accounted-for shelves. Never fill a blank by guessing."""
     if (not st.is_rest_phase or st.is_battle or st.is_ready or not st.shop_expanded
-            or st.in_promo_pick or st.upgrade_pending or st.frozen is not False
+            or st.in_promo_pick or st.upgrade_pending or st.frozen is not False or st.refresh_read_incomplete
             or st.shop_layout_conflict or st.uncertain_shop_slots
             or type(st.round_num) is not int or st.round_num <= 0
             or (st.is_question_round and st.round_num != 15)
@@ -91,6 +91,21 @@ def same_button(p, q) -> bool:
     return bool(p and q and all(abs(a - b) <= 6 for a, b in zip(p, q, strict=True)))
 
 
+def read_view(st, actor):
+    """快捷键补点还要核对首次读到的按钮、主题和等级对应的完整货架。"""
+    if st is None or actor is None or st.vision_fallback:
+        return None
+    before, point = shelf(st), button(st, actor)
+    if (not before or not point or before.cost > 4
+            or before.capacity != (4 if st.level == 1 else 5 if st.level <= 3 else 6)
+            or any(item[2] > 8 for _, item in before.offers)):
+        return None
+    center = actor.geo.refresh_btn(actor.w, actor.h, actor.k)
+    if abs(point[0] - center.x) > .06 * actor.h or abs(point[1] - center.y) > .035 * actor.h:
+        return None
+    return before, st.theme, point
+
+
 class ShopActionVerifier:
     """One receipt path for the native, ONNX and external OCR controllers."""
 
@@ -100,8 +115,37 @@ class ShopActionVerifier:
         self.actor = None
         self._pending_refresh = None
         self._pending_freeze = False
+        self._hotkey_refresh = None
+
+    def dispatch_refresh(self, actor, st, free):
+        self.begin_refresh(st, free)
+        proof = self.owner._alpha_refresh_probe
+        proof["used"] = True  # 首次输入异常或通道重建不能恢复补点资格。
+        view = read_view(st, actor)
+        channel = actor.refresh_shop(shop_expanded=st.shop_expanded, button_center=st.refresh_button_center)
+        if channel == "hotkey":
+            self._hotkey_refresh = proof
+            proof["hotkey"] = view
+            proof["used"] = not view or view[0].free != free
+        elif channel != "pointer":
+            # 兼容旧版未返回输入方式的控制器，继续走原货架复核。
+            proof["used"] = False
+
+    def _hotkey_frame_ok(self, proof, st, img):
+        if "hotkey" not in proof:
+            return True
+        before = proof["hotkey"]
+        view = read_view(st, self.actor)
+        o = self.owner
+        return (before and view and before[:2] == view[:2] and same_button(before[2], view[2])
+                and img is not None and img.shape[:2] == (self.actor.h, self.actor.w)
+                and not o._override_locked_fields and not getattr(getattr(self, "brain", None), "_override_locked_fields", None)
+                and o.vision.find_facing_cancel_button_fast(img) is None
+                and o.vision.read_equip_replace_cancel(self.context, img) is None
+                and not o.vision.has_facing_prompt(self.context, img, include_sell=True))
 
     def begin_refresh(self, st, free):
+        self._hotkey_refresh = None
         self.st = st
         self._pending_refresh = (st.money, free, self._shop_sig(st))
         self._remember_shop_action()
@@ -213,7 +257,13 @@ class ShopActionVerifier:
             self._clear_shop_action()
             return now, img
         point = button(now, self.actor)
-        if (shelf(now) != proof["before"] or not same_button(frames[-1], point)
+        control = o.read_manual_control()
+        if (not self._hotkey_frame_ok(proof, now, img)
+                or not control.get("click_inspect_uncertain", True)
+                or any(control.get(k) for k in ("pending_commands", "paused", "control_unavailable"))
+                or getattr(o, "_packet_recovery_guard", None) is not None
+                or getattr(o, "info_source", "vision") != "vision"
+                or shelf(now) != proof["before"] or not same_button(frames[-1], point)
                 or o._alpha_pending_shop is not pending or o._alpha_refresh_handoff is pending
                 or {"money", "shop", "refresh_cost", "free_refreshes"} & set(o._override_locked_fields)):
             return None
@@ -228,6 +278,7 @@ class ShopActionVerifier:
         return self.verify_shop_action(self.actor, now, img)
 
     def _clear_shop_action(self):
+        self._hotkey_refresh = None
         self._pending_refresh, self._pending_freeze = None, False
         self.owner._alpha_pending_shop = None
         self.owner._alpha_refresh_probe = None
@@ -280,6 +331,9 @@ class ShopActionVerifier:
             stable, consecutive = None, 0
             balances, retry_frames = [], []
             proof = getattr(o, "_alpha_refresh_probe", None)
+            hotkey, self._hotkey_refresh = self._hotkey_refresh, None
+            if proof and "hotkey" in proof and hotkey is not proof:
+                proof["used"] = True
             if proof and proof["pending"] is not pending:
                 proof = None
             for attempt in range(retries + 1):
@@ -299,6 +353,7 @@ class ShopActionVerifier:
                     balances.append(getattr(st, "money", None))
                     if proof and proof["before"] and not proof["used"] and not packet_mode:
                         if (st is None or shelf(st) != proof["before"] or token(st) != expected
+                                or not self._hotkey_frame_ok(proof, st, img)
                                 or (img is not None and o.vision.has_detail_panel(img))):
                             # A changed shelf or a possible debit permanently vetoes a second charge.
                             proof["used"] = True

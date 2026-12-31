@@ -243,6 +243,7 @@ class LiveScreenState:
     free_equipment_slots: frozenset[int] = frozenset()  # 促销券可选槽位，独立于被确认按钮遮住的卡名
     strategy_skill_ready: bool | None = None  # 模型的铃兰目标动作头专用
     strategy_skill_state: dict | None = None  # 本席位当前指令的手势、次数与费用
+    refresh_read_incomplete: bool = False  # 默认费用或推测等级不能作为补点证据。
     short_free_slots: frozenset[int] = frozenset()  # 寻呼模块不足三人，右侧有独立零价签的物理槽
     local_diy_slots: LocalDiySlots | None = None  # 只来自本局本人配置，识图帧不继承上一帧
 
@@ -846,7 +847,7 @@ class StrongholdVision:
         self._op_level_conflicts: set[str] = set()
         self._load_operator_level_rules(data_dir, alphaark_data_dir)
         self._cov_digit_templates: list[tuple[int, np.ndarray]] | None = None
-        self.vision_ai_enabled: bool = True
+        self.vision_ai_enabled: bool = False
         self._vision_ai: Any = None
 
     @property
@@ -1085,28 +1086,57 @@ class StrongholdVision:
                 return (int(round(b.cx)), int(round(b.cy)))
         return None
 
+    def _read_round_label(self, context: Any, img: np.ndarray) -> tuple[int | None, bool]:
+        """整行漏字时只放大左侧标签和紧邻的数字牌，不含中间波次和右侧耐久。"""
+        if context is None and self._custom_ocr_fn is None:
+            return None, False
+        h, w = img.shape[:2]
+        vx, vy, vw, vh = self.geo.resolve_viewport(w, h)
+        scale = min(vw / 1280, vh / 720)
+        if scale < .25:
+            return None, False
+        # 第二次用更宽的留白和较小的字高，避免 960 预览放大后再三倍插值丢字。
+        # 右界固定在中心左侧 92px，绝不延伸到波次、耐久区。
+        for left, top, height, zoom in ((246, 7, 50, 3), (258, 1, 62, 2)):
+            width = left - 92
+            band = PixelRect(round(vx + vw / 2 - left * scale), vy + round(top * scale),
+                             round(width * scale), round(height * scale))
+            size = (width * zoom, height * zoom)
+            boxes = sorted(self._read_detail(context, img, band, size), key=lambda b: b.x)
+            roi = band if self._custom_ocr_fn is not None else PixelRect(0, 0, *size)
+            unit = roi.w / width
+            text = self._join_ocr_text(boxes)
+            if "通过" in text or "结算" in text or "耐久" in text:
+                break
+            if not boxes or any(not (.90 <= b.score <= 1 and roi.x <= b.x < b.x + b.w <= roi.x + roi.w
+                                     and roi.y <= b.y < b.y + b.h <= roi.y + roi.h) for b in boxes):
+                continue
+            if any(not (-6 * unit <= b.x - (a.x + a.w) <= 20 * unit
+                        and abs(b.cy - boxes[0].cy) <= 10 * unit) for a, b in zip(boxes, boxes[1:])):
+                continue
+            if re.fullmatch(r"回合[?？﹖]{2}", text):
+                return 15, True
+            match = re.fullmatch(r"回合([1-9]|1[0-9]|20)", text)
+            if match:
+                return int(match[1]), False
+        return None, False
+
     def _read_banner_round(
-        self, context: Any, img: np.ndarray, boxes: list[OcrBox],
+        self, context: Any, img: np.ndarray, boxes: list[OcrBox], *, retry_label: bool = True,
     ) -> tuple[int | None, bool]:
         """只接受回合标签紧邻的数字或第 15 回合双问号「??」。MuMu 漏读青底数字时，右侧的耐久也可能是 1–20。"""
         h, w = img.shape[:2]
         _, _, vw, vh = self.geo.resolve_viewport(w, h)
         scale = min(vw / 1280.0, vh / 720.0)
 
-        def _is_settlement_round_label(box: OcrBox) -> bool:
-            if "通过" in box.text:
-                return True
-            return any(
-                b is not box
-                and "通过" in b.text
-                and -8 * scale <= box.x - (b.x + b.w) <= 20 * scale
-                and abs(b.cy - box.cy) <= max(12 * scale, box.h * 0.65)
-                for b in boxes
-            )
-
-        label = next((b for b in boxes if "回合" in b.text and not _is_settlement_round_label(b)), None)
-        if label is None:
+        banner = self._join_ocr_text(sorted(boxes, key=lambda b: b.x))
+        if "通过" in banner or "结算" in banner:
             return None, False
+        label = next((b for b in boxes if "回合" in b.text), None)
+        if label is None:
+            if not retry_label or self._banner_is_non_rest(banner):
+                return None, False
+            return self._read_round_label(context, img)
         token = label.text.split("回合", 1)[1].strip()
         edge = label.x + label.w
         following = None
@@ -1134,6 +1164,8 @@ class StrongholdVision:
         match = re.match(r"^(\d{1,2})(?![\d/])", token)
         if match and 1 <= int(match[1]) <= 20:
             return int(match[1]), False
+        if retry_label and re.match(r"^(?:\d{3,}|[Tt])", token):
+            return self._read_round_label(context, img)
 
         # 只放大紧邻「回合」的数字牌。PC 的浅色主题没有高饱和度青底。
         if context is None and self._custom_ocr_fn is None:
@@ -1316,6 +1348,13 @@ class StrongholdVision:
         """从联合模拟大厅进入难度页，沿用玩家的难度与搜寻方式。"""
         return self._joint_lobby_target(context, image, solo_tab=False)
 
+    @staticmethod
+    def _opening_roi(vx, vy, vw, vh, x, y, width, height) -> PixelRect:
+        """开局 HUD 相对左右边缘定位，宽屏增加的宽度留在中间。"""
+        scale = min(vw / 1280, vh / 720)
+        left = vx + vw - round((1280 - x) * scale) if x >= 640 else vx + round(x * scale)
+        return PixelRect(left, vy + round(y * vh / 720), round(width * scale), round(height * vh / 720))
+
     def _joint_lobby_target(
         self, context: Any, image: np.ndarray, *, solo_tab: bool,
     ) -> tuple[str, PixelPoint] | None:
@@ -1325,8 +1364,7 @@ class StrongholdVision:
         vx, vy, vw, vh = self.geo.update_viewport_from_image(img)
 
         def label(x, y, w, h, *expected):
-            roi = PixelRect(vx + round(x * vw / 1280), vy + round(y * vh / 720),
-                            round(w * vw / 1280), round(h * vh / 720))
+            roi = self._opening_roi(vx, vy, vw, vh, x, y, w, h)
             try:
                 hits = [(text, box) for text, box in self._opening_labels(context, img, roi)
                         if box.score >= 0.85]
@@ -1379,8 +1417,7 @@ class StrongholdVision:
         vx, vy, vw, vh = self.geo.update_viewport_from_image(img)
 
         def labels(x: int, y: int, w: int, h: int):
-            roi = PixelRect(vx + round(x * vw / 1280), vy + round(y * vh / 720),
-                            round(w * vw / 1280), round(h * vh / 720))
+            roi = self._opening_roi(vx, vy, vw, vh, x, y, w, h)
             return self._opening_labels(context, img, roi)
 
         # 大厅按钮左侧的箭头在雷电 14 上可能被并入「←独立模拟」。与入口节点同样只截文字。
@@ -1400,8 +1437,7 @@ class StrongholdVision:
         if img is None:
             return None
         vx, vy, vw, vh = self.geo.update_viewport_from_image(img)
-        roi = PixelRect(vx + round(930 * vw / 1280), vy + round(560 * vh / 720),
-                        round(350 * vw / 1280), round(160 * vh / 720))
+        roi = self._opening_roi(vx, vy, vw, vh, 930, 560, 350, 160)
         # 复用两个开局页的原始模板，识别仅作用于传入图像，不运行节点动作。
         if hasattr(context, "run_recognition") and self._custom_ocr_fn is None:
             for node in ("Stronghold_FlowConfirmInfo", "Stronghold_FlowConfirmSquad"):
@@ -1444,10 +1480,9 @@ class StrongholdVision:
     def _closure_free_slots(self, img: np.ndarray, k: float, slots=range(6)) -> frozenset[int]:
         h, w = img.shape[:2]
 
-        def cyan_zero(rect: PixelRect) -> bool:
+        def cyan_zero(rect: PixelRect, rx: float, ry: float) -> bool:
             # 可露希尔的 0 金在卡片右上角。检查青色环和暗心，排除白色标价、纯色图案。
             # 月落的 PC 90% 实机样本中，旧中心落在零字右下侧的笔画上。
-            rx, ry = (0.72, 0.05) if k == 0.9 else (0.75, 0.06)
             x, y = round(rect.x + rect.w * rx), round(rect.y + rect.h * ry)
             dx, dy = round(rect.w * 0.09), round(rect.h * 0.06)
             if min(dx, dy) < 4 or x - dx < 0 or y - dy < 0 or x + dx > w or y + dy > h:
@@ -1462,7 +1497,136 @@ class StrongholdVision:
             return bool(center.mean() > 0.5 and dark.mean() > 0.28
                         and all(part.any() for part in (cyan[:dy], cyan[dy:], cyan[:, :dx], cyan[:, dx:])))
 
-        return frozenset(s for s in slots if cyan_zero(self.geo.shop_card_rect(s, w, h, k, theme="closure")))
+        def confirmed(slot: int) -> bool:
+            rect = self.geo.shop_card_rect(slot, w, h, k, theme="closure")
+            # 同一物理槽的两种采样中心。保留 PC 90% 偏移，兼容 540p 放大后的价签。
+            return (k == .9 and cyan_zero(rect, .72, .05)) or cyan_zero(rect, .75, .06)
+
+        return frozenset(s for s in slots if confirmed(s))
+
+    @staticmethod
+    def _closure_name_band(card: PixelRect) -> PixelRect:
+        return PixelRect(card.x + round(.14 * card.w), card.y + round(.75 * card.h),
+                         round(.83 * card.w), round(.15 * card.h))
+
+    def closure_offer_matches(
+        self, context: Any, img: np.ndarray, k: float, selected: int,
+        names: dict[int, str], level: int, *, require_names: bool,
+    ) -> bool:
+        """按钮遮住被选卡名。只核对固定缩放下的三枚零价签及另外两张原槽干员。"""
+        if (set(names) != {3, 4, 5} or selected not in names
+                or self._closure_free_slots(img, k) != set(names)):
+            return False
+        h, w = img.shape[:2]
+        # 免费页可以没有升级列。若仍显示，不能忽略升级弹窗、矛盾或读不清的等级。
+        strip = self._run_ocr(context, img, self.geo.roi_shop_strip(w, h))
+        if "确认升级" in self._join_ocr_text(strip):
+            return False
+        column = any("".join(b.text.split()).upper() in ("LEVEL", "LEUEL", "升级", "已满级") for b in strip)
+        if column and self.closure_shop_level(context, img, k) != level:
+            return False
+        badges = set(self.core_covenants) | set(self.additional_covenants)
+        matched = 0
+        for slot, name in names.items():
+            if slot == selected:
+                continue
+            rect = self.geo.shop_card_rect(slot, w, h, k, theme="closure")
+            result = self._closure_card_name(context, img, self._closure_name_band(rect),
+                                             self.matcher.clean_to_entry, badges, min_score=.90)
+            if result is None:
+                if require_names or not column:
+                    return False
+                continue
+            if result[:2] != (name, "operator"):
+                return False
+            matched += 1
+        # 单帧定位可用完整的普通升级列。实际补点的两帧均须核实名字。
+        return matched == 2 or (not require_names and column and matched == 0)
+
+    def closure_shop_level(self, context: Any, img: np.ndarray, k: float) -> int | None:
+        """付款只认升级列的实测等级，不能用槽数下界或首回合默认值。"""
+        h, w = img.shape[:2]
+        strip = self._run_ocr(context, img, self.geo.roi_shop_strip(w, h))
+        return self._closure_level(context, img, k, strip)
+
+    def _closure_level(self, context, img, k, strip):
+        h, w = img.shape[:2]
+        vx, vy, vw, vh = self.geo.resolve_viewport(w, h)
+        scale = self.geo.base_scale(vw, vh) * k
+        if "确认升级" in self._join_ocr_text(strip):
+            return None
+        # 最靠右的升级牌仍在四格商店首张商品的左侧，不能按全宽百分比裁掉。
+        limit = self.geo.shop_card_rect(2, w, h, k, theme="closure").x
+        anchors = [b for b in strip if .85 <= b.score <= 1 and vx <= b.cx < limit
+                   and vy + .69 * vh < b.cy < vy + vh
+                   and "".join(b.text.split()).upper() in ("LEVEL", "LEUEL", "升级", "已满级")]
+        if not anchors or max(b.cx for b in anchors) - min(b.cx for b in anchors) > 45 * scale:
+            return None
+        ux = round(anchors[0].cx)
+        levels = {6} if any("已满级" in b.text for b in anchors) else set()
+        bars = self._read_shop_bars(img[:vy + vh], ux, scale)
+        if bars is not None:
+            levels.add(bars)
+        # 罗马数字位于 LEVEL 和升级按钮之间，商品左上角阶数不能算作等级。
+        roi = PixelRect(ux - round(42 * scale), vy + vh - round(236 * scale),
+                        round(84 * scale), round(90 * scale))
+        if roi.x < vx:
+            return None
+        for b in strip:
+            token = "".join(b.text.split()).upper()
+            if (token in ROMAN_TO_LEVEL and token != "L" and .85 <= b.score <= 1
+                    and roi.x <= b.cx < roi.x + roi.w and roi.y <= b.cy < roi.y + roi.h):
+                levels.add(ROMAN_TO_LEVEL[token])
+        if not levels:
+            boxes = self._run_ocr(context, img, roi)
+            token = self._join_ocr_text(sorted(boxes, key=lambda b: b.x)).upper()
+            if (token in ROMAN_TO_LEVEL and token != "L"
+                    and all(.85 <= b.score <= 1 and roi.x <= b.cx < roi.x + roi.w
+                            and roi.y <= b.cy < roi.y + roi.h for b in boxes)):
+                levels.add(ROMAN_TO_LEVEL[token])
+        return levels.pop() if len(levels) == 1 else None
+
+    @staticmethod
+    def _closure_price_rect(card: PixelRect) -> PixelRect:
+        # 与青色零价环同心，左右各留约一个笔画的边距，不含左上角阶数。
+        return PixelRect(card.x + round(.65 * card.w), card.y,
+                         round(.20 * card.w), round(.14 * card.h))
+
+    def closure_card_price(
+        self, context: Any, img: np.ndarray, card: PixelRect, *, strip_boxes: Iterable[OcrBox] = (),
+    ) -> int | None:
+        """只读本槽右上角。金色和白色数字都保留红通道，放大时留出暗边。"""
+        # 整排 OCR 框允许略宽，但必须完整留在本卡。冲突时不再择优猜价。
+        tags = [b for b in strip_boxes if .85 <= b.score <= 1 and re.fullmatch("[0-8]", b.text.strip())
+                and card.x + .60 * card.w <= b.cx < card.x + .96 * card.w
+                and card.y <= b.cy < card.y + .18 * card.h
+                and card.x <= b.x < b.x + b.w <= card.x + card.w]
+        if tags:
+            return int(tags[0].text.strip()) if len(tags) == 1 else None
+        rect = self._closure_price_rect(card)
+        crop = self._crop_rect(img, rect)
+        if crop.shape != (rect.h, rect.w, 3) or min(rect.w, rect.h) < 8:
+            return None
+        if self._custom_ocr_fn is None:
+            red = crop[:, :, 2]
+            if np.ptp(red) < 32:
+                return None
+            digit = cv2.resize(cv2.normalize(red, None, 0, 255, cv2.NORM_MINMAX),
+                               (72, 64), interpolation=cv2.INTER_CUBIC)
+            padded = cv2.copyMakeBorder(digit, 10, 10, 12, 12, cv2.BORDER_CONSTANT, value=0)
+            img = cv2.cvtColor(padded, cv2.COLOR_GRAY2BGR)
+            rect = PixelRect(0, 0, img.shape[1], img.shape[0])
+        boxes = self._run_ocr(context, img, rect)
+        if len(boxes) != 1:
+            return None
+        b = boxes[0]
+        token = b.text.strip()
+        if (.85 <= b.score <= 1 and re.fullmatch("[0-8]", token)
+                and rect.x <= b.x < b.x + b.w <= rect.x + rect.w
+                and rect.y <= b.y < b.y + b.h <= rect.y + rect.h
+                and abs(b.cx - rect.center.x) <= .30 * rect.w):
+            return int(token)
+        return None
 
     def _update_viewport_preserving_board_layout(
         self, image: np.ndarray, *, k: float = 1.0,
@@ -1723,10 +1887,70 @@ class StrongholdVision:
         dst = cv2.resize(crop, (116, 144), interpolation=cv2.INTER_AREA)
         if classic:
             return classic_shop.is_empty(dst)
+        pattern = self._closure_sold_pattern(dst)
+        return pattern is not None and bool(pattern[1].mean() >= .92)
+
+    @staticmethod
+    def _closure_sold_pattern(dst):
         head = cv2.inRange(dst[16:39, 10:106], (36, 10, 6), (81, 53, 49))
-        badge = cv2.inRange(dst[42:66, 33:83], (82, 20, 8), (200, 105, 85))
+        badge = cv2.inRange(dst[42:66, 33:83], (82, 20, 8), (200, 105, 85)) > 0
+        if (head > 0).mean() < .75 or badge.mean() < .10:
+            return None
         dark = dst[103:128, 10:106].max(axis=2) <= 36
-        return bool((head > 0).mean() >= 0.75 and (badge > 0).mean() >= 0.10 and dark.mean() >= 0.92)
+        return badge, dark
+
+    def _closure_occluded_sold(self, context, img, rects, confirmed, candidates, strip_boxes):
+        """只与同帧原判定通过的空槽比较。补认结果不能用作下一格的对照。"""
+        if not confirmed or not candidates or (context is None and self._custom_ocr_fn is None):
+            return set()
+
+        def sample(i):
+            rect = rects[i]
+            crop = self._crop_rect(img, rect)
+            if not crop.size or crop.shape[:2] != (rect.h, rect.w):
+                return None
+            tile = cv2.resize(crop, (116, 144), interpolation=cv2.INTER_AREA)
+            pattern = self._closure_sold_pattern(tile)
+            if pattern is None:
+                return None
+            badge, dark = pattern
+            # 蓝色必须集中在中央徽章，不能是整片蓝色立绘或背景。
+            if badge.mean() > .80 or badge[:, 15:35].mean() < .10:
+                return None
+            # 白色或金色数字即使 OCR 漏读，右上价签区仍有明显的亮笔画。
+            if (tile[:20, 75:99, 2] > 150).mean() >= .05:
+                return None
+            for b in strip_boxes:
+                if not (rect.x <= b.cx < rect.x + rect.w and rect.y <= b.cy < rect.y + rect.h):
+                    continue
+                if (b.cy >= rect.y + .68 * rect.h or
+                        (b.cy <= rect.y + .20 * rect.h and b.cx >= rect.x + .55 * rect.w)):
+                    return None
+            return tile[10:91, 10:106], badge, dark
+
+        refs = [ref for i in confirmed if (ref := sample(i)) is not None]
+        if not refs:
+            return set()
+        recovered = set()
+        for i in candidates:
+            value = sample(i)
+            if value is None:
+                continue
+            body, badge, dark = value
+            # 遮挡只许集中在一小段横向范围，其余底色仍须几乎全黑。
+            clear = dark.mean(axis=0) >= .85
+            cols = np.flatnonzero(np.logical_not(clear))
+            if (not .65 <= dark.mean() < .92 or not cols.size or cols[-1] - cols[0] >= 36
+                    or dark[:, clear].mean() < .96):
+                continue
+            if not any(cv2.absdiff(body, other).mean() <= 12
+                       and np.count_nonzero(badge & mark) >= .65 * max(badge.sum(), mark.sum())
+                       for other, mark, _ in refs):
+                continue
+            # 整排可能漏掉在售价签。仍须对原槽单独补读，不能只信相似的底图。
+            if self.closure_card_price(context, img, rects[i]) is None:
+                recovered.add(i)
+        return recovered
 
     def is_no_funds_toast(self, context: Any, image: np.ndarray) -> bool:
         """检测右上角是否弹出『资金不足』浮窗提示（对齐 StrongholdProtocol@ShopNoFundsOcr）。"""
@@ -1883,7 +2107,7 @@ class StrongholdVision:
         cache = bank.setdefault("overlay_masks", {})
         if taken not in cache:
             yy, xx = np.ogrid[:32, :32]
-            visible = yy <= 21 if taken else ~((xx >= 19) & (yy <= 12))
+            visible = yy <= 21 if taken else np.logical_not((xx >= 19) & (yy <= 12))
             mask = bank["inner_mask"] & visible
             cache[taken] = {"inner_mask": mask, "ids": bank["ids"],
                             "full_mat": self._build_portrait_feature_matrix(bank, mask)}
@@ -2475,7 +2699,7 @@ class StrongholdVision:
 
         from agent.coop_support import (
             COOP_MY_TURN_TOKENS, COOP_WAIT_OTHER_TOKENS,
-            cluster_coop_reward_options, infer_reward_grid,
+            cluster_coop_reward_options, infer_reward_grid, reward_hud_fragment,
         )
 
         body_boxes = self._run_ocr(
@@ -2484,6 +2708,9 @@ class StrongholdVision:
         header = "".join(b.text.replace(" ", "") for b in top_right_boxes)
         turn_hint = any(token in header for token in COOP_MY_TURN_TOKENS + COOP_WAIT_OTHER_TOKENS)
         wait_hint = any(token in b.text.replace(" ", "") for b in body_boxes for token in COOP_WAIT_OTHER_TOKENS)
+        if not (coop_mode or turn_hint or wait_hint):
+            # 两条识别路径共用过滤后的正文，避免残字既伪造第四格又拉偏单人右卡。
+            body_boxes = [b for b in body_boxes if not reward_hud_fragment(b, w)]
         if coop_mode or turn_hint or wait_hint or len(body_boxes) >= 4:
             res = cluster_coop_reward_options(
                 img, body_boxes, kind=kind, matcher=self.matcher, equip_tiers=self._equip_tiers,
@@ -3438,6 +3665,26 @@ class StrongholdVision:
                     if merged_val in valid_lvs:
                         lv_val = merged_val
 
+        # The compact left panel starts its digits before the standard digits
+        # ROI. Check the whole number, including room for the second digit.
+        if (lv_val is None and can_ocr and self.has_detail_panel(img)
+                and not any(self._select_detail_lv_value([b], lv_roi, valid_lvs, digits_only=False) in valid_lvs
+                            for b in lv_candidates + fresh_boxes + digit_boxes)):
+            vx, vy, vw, vh = self.geo.resolve_viewport(w, h)
+            readings = []
+            for left, top, right in ((65, 168, 112), (66, 169, 108)):
+                part = img[vy + round(top*vh/540):vy + round(195*vh/540),
+                           vx + round(left*vw/960):vx + round(right*vw/960)]
+                if not part.size or int(part.max()) - int(part.min()) < 12:
+                    return (None, None)
+                zoom = cv2.resize(part, ((right-left)*4, (195-top)*4), interpolation=cv2.INTER_CUBIC)
+                hits = self._run_ocr(context, zoom, PixelRect(0, 0, zoom.shape[1], zoom.shape[0]))
+                if (len(hits) != 1 or not hits[0].score >= .98
+                        or hits[0].text.strip() not in {str(init_lv), str(elite_lv)}):
+                    return (None, None)
+                readings.append(int(hits[0].text.strip()))
+            if readings[0] == readings[1]:
+                lv_val = readings[0]
         if lv_val is None:
             return (None, None)
         if lv_val == elite_lv:
@@ -4269,17 +4516,17 @@ class StrongholdVision:
             crop = cv2.resize(crop, (810, height), interpolation=cv2.INTER_AREA)
 
         h_roi, w_roi = crop.shape[:2]
-        # 整备区底部叠加红色/橙红警示横幅（「当前存在无法放置的单位，在休整期结束时将被清空」等）时，
-        # 高对比红底白字会把下方空格误判为有人。横跨整排 >=30% 宽度的红条只可能是系统横幅，
-        # 此时仅取横幅上方的干员躯干区域判定占槽，彻底消除红条下的空槽误报。
-        b_ch = crop[:, :, 0].astype(np.int16)
-        g_ch = crop[:, :, 1].astype(np.int16)
-        r_ch = crop[:, :, 2].astype(np.int16)
-        banner_mask = (r_ch >= 120) & ((r_ch - g_ch) >= 35) & ((r_ch - b_ch) >= 35)
-        row_red_ratio = banner_mask.mean(axis=1)
-        lower_start = max(1, int(h_roi * 0.45))
-        banner_rows = np.where(row_red_ratio[lower_start:] >= 0.30)[0]
-        y_limit = (lower_start + int(banner_rows[0]) - 1) if banner_rows.size >= 4 else h_roi
+        # 浅橙沙地也会横跨整排。只裁深色或强红的连续条带；衣饰的两行
+        # 红边在 540p → 720p 插值后可占四行，厚度门槛随整备区一起缩放。
+        b_ch, g_ch, r_ch = cv2.split(crop[:, :, :3].astype(np.int16))
+        warning = ((r_ch >= 120) & (r_ch - g_ch >= 55)
+                   & (10 * g_ch <= 7 * r_ch) & (2 * b_ch <= r_ch)
+                   & ((g_ch <= 120) | (r_ch - g_ch >= 100)))
+        rows = warning.mean(axis=1) >= .30
+        rows[:max(1, int(h_roi * .45))] = False
+        min_rows = max(4, round(h_roi * .075))
+        spans = np.flatnonzero(np.diff(np.r_[False, rows, False])).reshape(-1, 2)
+        y_limit = next((int(y) - 1 for y, end in spans if end - y >= min_rows), h_roi)
 
         slot_w = w_roi / 10.0
         scores: list[tuple[int, float, float]] = []
@@ -4540,6 +4787,30 @@ class StrongholdVision:
         if img is None:
             return False
         return self.has_detail_panel(img) or self.has_facing_prompt(context, img, include_sell=True)
+
+    def has_selected_sell_button(
+        self, context: Any, img: np.ndarray, position: int | tuple[int, int], *, expanded: bool, k: float,
+    ) -> bool:
+        """只认目标附近独立的「出售」浮钮。排除左侧说明、右下拖放区和朝向提示。"""
+        h, w = img.shape[:2]
+        vx, vy, vw, vh = self.geo.resolve_viewport(w, h)
+        if isinstance(position, int):
+            point = self.geo.bench_slot_point(position, w, h, shop_expanded=expanded, k=k)
+        else:
+            point = self.geo.board_cell_point(*position, w, h, shop_expanded=expanded)
+        roi = PixelRect(vx + round(.18 * vw), vy + round(.08 * vh), round(.76 * vw), round(.80 * vh))
+        boxes = self._run_ocr(context, img, roi)
+        text = self._join_ocr_text(boxes)
+        if any(token in text for token in ("拖回中心", "区域取消", "点击取消")):
+            return False
+        hits = [b for b in boxes if "".join(b.text.split()) == "出售"]
+        if len(hits) != 1:
+            return False
+        b = hits[0]
+        return bool(.90 <= b.score <= 1 and .015 * vw <= b.w <= .09 * vw and .012 * vh <= b.h <= .07 * vh
+                    and roi.x <= b.cx < roi.x + roi.w and roi.y <= b.cy < roi.y + roi.h
+                    and not (b.cx >= vx + .82 * vw and b.cy >= vy + .70 * vh)
+                    and abs(b.cx - point.x) <= .20 * vw and -.36 * vh <= b.cy - point.y <= .15 * vh)
 
     def has_facing_prompt(
         self,
@@ -4832,14 +5103,12 @@ class StrongholdVision:
         return None, best_tr, gap
 
     def is_shop_collapsed(self, context: Any, image: np.ndarray) -> bool:
-        """只有明确看到「展开」才可切换，转场期间按钮可能不可见。"""
+        """开店前复用拖动确认的同帧证据，缺字时必须有完整的收起牌。"""
         img = _normalize_bgr_uint8(image)
         if img is None:
             return False
-        h, w = img.shape[:2]
-        boxes = self._run_ocr(context, img, self.geo.roi_collapse_label(w, h))
-        return (any(b.score >= 0.75 and "展开" in b.text for b in boxes)
-                and not any("收起" in b.text for b in boxes))
+        with self.same_frame_ocr(context, img):
+            return self.shop_toggle_expanded(context, img) is False
 
     def is_shop_expanded(self, context: Any, image: np.ndarray, k: float = 1.0) -> bool:
         """
@@ -4928,54 +5197,69 @@ class StrongholdVision:
         return (closure_pink >= 0.22 and not self._closure_battle_banner(img)
                 and self.detect_shop_theme(img, default="") == "closure")
 
-    def _closure_collapsed_badge(self, image: np.ndarray) -> bool:
-        """可露希尔 90% 收起态的 LEVEL 牌。缺字时同时核对双箭头、数字和底板。"""
+    @staticmethod
+    def _closure_badge_scale(image: np.ndarray, geo) -> float | None:
+        """右下角等级牌须同时有红色双箭头、青色数字和深色底板。"""
         h, w = image.shape[:2]
-        vx, vy, vw, vh = self.geo.resolve_viewport(w, h)
-        scale = self.geo.base_scale(vw, vh)
+        vx, vy, vw, vh = geo.resolve_viewport(w, h)
         right, bottom = vx + vw, vy + vh
-        x0, x1 = right - round(320 * scale), right - round(220 * scale)
-        y0, y1 = bottom - round(216 * scale), bottom - round(120 * scale)
-        if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h and x1 - x0 >= 24 and y1 - y0 >= 24):
-            return False
-        tile = cv2.resize(image[y0:y1, x0:x1, :3], (50, 48))
-        b, g, r = cv2.split(tile.astype(np.int16))
-        arrows = (r > g + 45) & (r > b + 20)
-        if min(arrows[20:28, 3:11].mean(), arrows[20:28, 40:48].mean()) < .14:
-            return False
-        cyan = (b > r + 45) & (g > r + 55) & (g > 115)
-        dark = tile[6:37, 2:48].max(axis=2) < 90
-        return bool(.075 <= cyan[14:34, 12:37].mean() <= .65 and dark.mean() >= .58
-                    and self.detect_shop_theme(image, default="") == "closure"
-                    and self.has_ready_button_fast(image, .9))
+        for k in (.9, 1.0):
+            scale = geo.base_scale(vw, vh) * (k / .9)
+            x0, x1 = right - round(320 * scale), right - round(220 * scale)
+            y0, y1 = bottom - round(216 * scale), bottom - round(120 * scale)
+            if not (vx <= x0 < x1 <= w and vy <= y0 < y1 <= h and min(x1-x0, y1-y0) >= 24):
+                continue
+            tile = cv2.resize(image[y0:y1, x0:x1, :3], (50, 48))
+            b, g, r = cv2.split(tile.astype(np.int16))
+            arrows = (r > g + 45) & (r > b + 20)
+            if min(arrows[20:28, 3:11].mean(), arrows[20:28, 40:48].mean()) < .14:
+                continue
+            cyan = (b > r + 45) & (g > r + 55) & (g > 115)
+            dark = tile[6:37, 2:48].max(axis=2) < 90
+            if .075 <= cyan[14:34, 12:37].mean() <= .65 and dark.mean() >= .58:
+                return k
+        return None
+
+    def _closure_collapsed_badge(self, image: np.ndarray) -> bool:
+        k = self._closure_badge_scale(image, self.geo)
+        return (k is not None and self.detect_shop_theme(image, default="") == "closure"
+                and self.has_ready_button_fast(image, k))
 
     def shop_toggle_expanded(self, context: Any, image: np.ndarray) -> bool | None:
-        """仅凭明确开合文字或未遮挡的收起态等级框判断，冲突时等待新帧。"""
+        """冲突文字、动画与出售遮罩均不能授权切换镜头。"""
         if context is None or image is None or not image.size:
             return None
         h, w = image.shape[:2]
         words = self._run_ocr(context, image, self.geo.roi_collapse_label(w, h))
-        # 售出浮层可遮住按钮文字，但还可能透出等级牌。不能拿它确认收起。
         caption = "".join("".join(b.text.split()) for b in words)
-        if "售出" in caption or "拖拽" in caption:
+        if any(t in caption for t in ("售出", "拖拽", "出售")):
             return None
-        # 三角按钮偶尔被 OCR 识别为紧跟在文字后的单个「口」。
-        labels = {re.sub(r"[^\u4e00-\u9fff]", "", b.text) for b in words if b.score >= .82}
-        hints = {token for token in ("收起", "展开") if any(token in b.text for b in words)}
+        hints = {t for t in ("收起", "展开") if t in caption}
         if hints:
-            if len(hints) == 1:
-                token = next(iter(hints))
-                if token in labels or token + "口" in labels:
-                    # 开合动画可能同时留下上一帧的「收起」字样和已收起的等级牌。
-                    if token == "收起" and self._closure_collapsed_badge(image):
-                        return None
-                    return token == "收起"
+            labels = {re.sub(r"[^一-鿿]", "", b.text) for b in words if b.score >= .82}
+            if len(hints) != 1 or not any(h in labels or h + "口" in labels for h in hints):
+                return None
+            if "收起" in hints:
+                if (StrongholdVision._closure_badge_scale(image, self.geo) is not None
+                        or classic_shop.collapsed_badge(image, self.geo)):
+                    return None
+                return True
+            return False
+
+        # 单凭刷新熄灭或整备区下移不能认定收起。两种皮肤均要有就绪按钮。
+        k = classic_shop.panel_scale(image, self.geo)
+        if k:
+            if not self.has_ready_button_fast(image, k) or not classic_shop.collapsed_badge(image, self.geo):
+                return None
+        else:
+            k = self._closure_badge_scale(image, self.geo)
+            if not k or self.detect_shop_theme(image, default="") != "closure" or not self.has_ready_button_fast(image, k):
+                return None
+        if (self.is_shop_expanded_fast(image, k) or self.has_lit_refresh(image, k)
+                or self.has_detail_panel(image) or self.find_facing_cancel_button_fast(image) is not None
+                or self.has_facing_prompt(context, image, include_sell=True)):
             return None
-        if ((classic_shop.collapsed_badge(image, self.geo) and not self.is_shop_expanded_fast(image))
-                or (self._closure_collapsed_badge(image) and not self.is_shop_expanded_fast(image, .9))):
-            if not self.has_detail_panel(image):
-                return False
-        return None
+        return False
 
     def has_lit_refresh(self, img: np.ndarray, k: float) -> bool:
         """检查刷新按钮本身，避免仅凭整备区边缘推断商店展开。"""
@@ -5041,7 +5325,7 @@ class StrongholdVision:
                 (80, 90, 90),
                 (105, 255, 255),
             )
-            if collapsed_level_teal >= 0.11:
+            if collapsed_level_teal >= 0.11 or self._closure_collapsed_badge(img):
                 return False
             # 非经典皮肤或三选一晋升页无刷新/冻结按钮时，至少命中 2 张卡位竖边才判已展开（排除单格整备地砖误触）
             edge_hits = sum(1 for slot in range(6) if self.has_shop_card_edges(img, slot, k))
@@ -5559,6 +5843,71 @@ class StrongholdVision:
             return boxes[0].score
         return confidence
 
+    def _closure_card_name(self, context: Any, img: np.ndarray, band: PixelRect,
+                           catalog: dict, badges: set[str], *, min_score: float = .85,
+                           isolated_glyph: bool = False) -> tuple[str, str, float] | None:
+        """在同一张卡的完整名字行复读，不能靠截断长名或模糊匹配提升置信度。"""
+        def exact(boxes, roi):
+            if len(boxes) != 1 or not min_score <= boxes[0].score <= 1:
+                return None
+            b = boxes[0]
+            if not (roi.x <= b.cx < roi.x + roi.w and roi.y <= b.cy < roi.y + roi.h):
+                return None
+            if isolated_glyph and not (roi.x <= b.x < b.x + b.w <= roi.x + roi.w
+                                       and roi.y <= b.y < b.y + b.h <= roi.y + roi.h):
+                return None
+            text = "".join(b.text.split())
+            if text in catalog and not _is_covenant_badge_text(text, badges, catalog):
+                name, kind = catalog[text]
+                return name, kind, b.score
+            return None
+
+        if band.w < 12 or band.h < 8:
+            return None
+        size = (round(band.w * 72 / band.h), 72)
+        raw = self._read_detail(context, img, band, size)
+        result = exact(raw, band if self._custom_ocr_fn is not None else PixelRect(0, 0, *size))
+        if result is not None:
+            return result
+        label = self._crop_rect(img, band)
+        if label.shape != (band.h, band.w, 3):
+            return None
+        # 暗蓝底在红通道较暗。逐行扣除底色，保留白字抗锯齿和细笔画，不改原帧。
+        red = label[:, :, 2].astype(np.float32)
+        ink = red - np.percentile(red, 15, axis=1)[:, None]
+        high = np.percentile(ink, 98)
+        if high < 24:
+            if raw or isolated_glyph:
+                return None
+            # 暗卡的实测框可能上下漂移。保留完整行宽，垂直各补少量边距再查一次。
+            pad = max(1, band.h // 5)
+            wider = PixelRect(band.x, band.y - pad, band.w, band.h + 2 * pad)
+            enlarged = (size[0], round(72 * wider.h / band.h))
+            boxes = self._read_detail(context, img, wider, enlarged)
+            return exact(boxes, wider if self._custom_ocr_fn is not None else PixelRect(0, 0, *enlarged))
+        clean = np.clip(ink * (255 / high), 0, 255).astype(np.uint8)
+        patch = cv2.resize(clean, size, interpolation=cv2.INTER_CUBIC)
+        patch = cv2.copyMakeBorder(patch, 8, 8, 12, 12, cv2.BORDER_CONSTANT, value=0)
+        enhanced = cv2.cvtColor(patch, cv2.COLOR_GRAY2BGR)
+        roi = PixelRect(0, 0, enhanced.shape[1], enhanced.shape[0])
+        retry = self._run_ocr(context, enhanced, roi)
+        if not isolated_glyph or raw or retry:
+            return exact(retry, roi)
+
+        # 两次整行均为空时，只有整行全部亮笔画恰好占一个字才消除右侧留白。
+        # 不能从多字名中截取首字，也不能用孤立字覆盖已有的矛盾读数。
+        x, y, gw, gh = cv2.boundingRect((clean >= 128).astype(np.uint8))
+        if not (0 < x < .25 * band.w and 0 < y and y + gh < band.h
+                and gh >= .45 * band.h and .65 * gh <= gw <= 1.25 * gh and gw <= .25 * band.w):
+            return None
+        glyph = clean[:, max(0, x - 2):x + gw + 2]
+        pad = max(2, band.h // 5)
+        glyph = cv2.copyMakeBorder(glyph, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
+        glyph = cv2.resize(glyph, (96, 96), interpolation=cv2.INTER_CUBIC)
+        roi = PixelRect(0, 0, 96, 96)
+        result = exact(self._run_ocr(context, cv2.cvtColor(glyph, cv2.COLOR_GRAY2BGR), roi), roi)
+        return result if result and len(result[0]) == 1 else None
+
     def _classic_card_name(self, context: Any, img: np.ndarray, card: PixelRect,
                            catalog: dict, badges: set[str]) -> tuple[str, str, float] | None:
         """冻结、发灰、单字商品的局部复读。只接受卡池精确命中。"""
@@ -5768,7 +6117,8 @@ class StrongholdVision:
         ):
             return st
 
-        st.round_num, st.is_question_round = self._read_banner_round(context, img, sorted_top)
+        st.round_num, st.is_question_round = self._read_banner_round(
+            context, img, sorted_top, retry_label=eff_theme == "closure")
 
         if not controls_only:
             if read_hp:
@@ -5885,8 +6235,11 @@ class StrongholdVision:
         if m_free:
             st.refresh_cost = 0
             st.free_refreshes = int(m_free.group(1)) if m_free.group(1) else 1
+            st.refresh_read_incomplete = not any(
+                b.score >= .85 and "".join(b.text.split()).upper() == m_free.group(0).upper()
+                for b in ctrl_boxes)
         elif "刷新" in ctrl_joined and (not controls_only or with_refresh_cost):
-            st.refresh_cost = None if classic_k else 1
+            st.refresh_cost = None
             # 精准读取「刷新」按钮正上方小圆圈里的真实刷新费用（支持 0/1/2，例如规程/策略减费后刷新仅需 1 金）
             ref_anchor = next((b for b in ctrl_boxes if "刷新" in b.text), None)
             if classic_k:
@@ -5907,6 +6260,8 @@ class StrongholdVision:
                 r_val = _parse_first_int("".join(b.text for b in r_boxes))
                 if r_val is not None and 1 <= r_val <= 4:
                     st.refresh_cost = r_val
+                    st.refresh_read_incomplete = not (
+                        len(r_boxes) == 1 and r_boxes[0].score >= .75 and r_boxes[0].text.strip() == str(r_val))
                 else:
                     # 小框漏读/读到 0 时，回退主控栏 OCR 里「刷新」左侧同行黄圈数字（常在 ref_anchor.x-60 同行）
                     peers = [
@@ -5920,6 +6275,21 @@ class StrongholdVision:
                     if peers:
                         nearest = max(peers, key=lambda b: b.cx)
                         st.refresh_cost = int(str(nearest.text).strip())
+                        st.refresh_read_incomplete = nearest.score < .75 or len(peers) != 1
+
+            if (eff_theme == "closure" and st.refresh_cost is None and st.refresh_button_center
+                    and context is not None):
+                # 单独裁取「刷新」左侧同行的费用，避开文字上方的免费次数和更左侧的冻结键。
+                cx, cy = st.refresh_button_center
+                scale = self.geo.base_scale(vw, vh) * k
+                roi = PixelRect(cx - round(118 * scale), cy - round(25 * scale),
+                                round(72 * scale), round(50 * scale))
+                fee = self._read_detail(context, img, roi, (108, 75))
+                if len(fee) == 1 and .85 <= fee[0].score <= 1 and re.fullmatch("[1-4]", fee[0].text.strip()):
+                    st.refresh_cost = int(fee[0].text.strip())
+            if not classic_k and st.refresh_cost is None:
+                st.refresh_cost = 1
+                st.refresh_read_incomplete = True
 
         # 3) 右下资金数字
         if not controls_only:
@@ -5997,8 +6367,12 @@ class StrongholdVision:
                 st.upgrade_button_center = (ux, uy_center)
                 if st.level is None and classic_k:
                     st.level = classic_shop.read_level(img, ux, vy + vh, classic_scale)
-                if st.level is None and not st.upgrade_pending and eff_theme == "closure":
-                    st.level = self._read_shop_bars(img, ux, s_ui)
+                if not st.upgrade_pending and eff_theme == "closure":
+                    measured = self._closure_level(context, img, k, strip_boxes)
+                    if measured is not None:
+                        st.level = measured
+                    else:
+                        st.refresh_read_incomplete = True
 
                 # 先从整条 OCR 中围绕动态中心 ux 查找罗马等级（不再写死 b.cx < 0.28w，完美兼容 1-2 本偏右的升级卡！）
                 if st.level is None:
@@ -6009,7 +6383,7 @@ class StrongholdVision:
                             break
 
                 # 若整条 OCR 漏扫了卡面粉色屏幕内的罗马数字，切窄小框（避开左右 << >> 箭头，宽度放宽以完整包住 II/III/IV/VI）精准 OCR！
-                if st.level is None and context is not None:
+                if st.level is None and context is not None and eff_theme != "closure":
                     lv_w = int(round(76 * s_ui))
                     lv_h = int(round(54 * s_ui))
                     lv_y = (
@@ -6050,9 +6424,11 @@ class StrongholdVision:
                     elif eff_theme == "closure":
                         # 可露希尔主题 Ⅱ 本已有五个卡位，按钮在屏宽约 17.5%。
                         # 此处只给出下界，不能以按钮左移为由把 Ⅱ 本判成 Ⅲ 本。
-                        min_lv = 2 if ux_ratio <= 0.24 else 1
+                        # 宽屏额外的宽度在升级牌左侧。按右侧 HUD 对齐到基准视口。
+                        min_lv = 2 if vx + vw - ux >= .76 * 1920 * self.geo.base_scale(vw, vh) else 1
                     if st.level is None or ((classic_k or st.level == 1) and st.level < min_lv):
                         st.level = min_lv
+                        st.refresh_read_incomplete = True
 
                 if st.level != 6 and not controls_only and st.upgrade_cost is None and not (
                         classic_k and st.in_promo_pick):
@@ -6061,6 +6437,9 @@ class StrongholdVision:
                         raw_tok = b.text.strip().translate(_CIRCLED_COSTS)
                         if (
                             abs(b.cx - ux) < 75 * s_ui
+                            and (eff_theme != "closure" or (
+                                b.score >= .85 and abs(b.cx - ux) < 42 * s_ui
+                                and b.cy >= vy + vh - 346 * s_ui and re.fullmatch(r"[0-9]{1,2}", raw_tok)))
                             and b.cy < max_cost_cy
                             and (raw_tok.isdigit() or raw_tok in ("O", "o", "Q", "D"))
                         ):
@@ -6068,7 +6447,17 @@ class StrongholdVision:
                             if val is not None and 0 <= val <= 16:
                                 st.upgrade_cost = val
                                 break
-                    if st.upgrade_cost is None and context is not None:
+                    if st.upgrade_cost is None and eff_theme == "closure":
+                        # 价签紧贴 LEVEL 上沿。固定在 0.692h 的框在缩小 UI 时会切掉数字下半部。
+                        bottom = level_anchor.y if level_anchor else vy + vh - round(255 * s_ui)
+                        u_rect = PixelRect(ux - round(42 * s_ui), bottom - round(64 * s_ui),
+                                           round(84 * s_ui), round(64 * s_ui))
+                        boxes = self._read_detail(context, img, u_rect, (126, 96))
+                        if len(boxes) == 1 and .85 <= boxes[0].score <= 1:
+                            token = boxes[0].text.strip().translate(_CIRCLED_COSTS)
+                            if re.fullmatch(r"[0-9]|1[0-6]", token):
+                                st.upgrade_cost = int(token)
+                    elif st.upgrade_cost is None and context is not None:
                         u_rect = PixelRect(
                             max(0, int(ux - 42 * s_ui)),
                             max(0, int(h * 0.692)),
@@ -6080,6 +6469,7 @@ class StrongholdVision:
                         if u_val is not None and 0 <= u_val <= 16:
                             st.upgrade_cost = u_val
             elif st.level is None:
+                st.refresh_read_incomplete = True
                 for b in strip_boxes:
                     upper = b.text.strip().upper().replace(" ", "")
                     if upper in ROMAN_TO_LEVEL and b.cx < w * 0.45 and (h * 0.72) <= b.cy <= (h * 0.95):
@@ -6095,8 +6485,11 @@ class StrongholdVision:
                     if b.score >= 0.45 and h * 0.69 <= b.cy <= h * price_bottom and re.fullmatch(r"[0-8]", raw_ptok):
                         price_boxes.append((b.cx, b.cy, int(raw_ptok)))
 
+            full_closure_offer = False
             if eff_theme == "closure":
                 free = self._closure_free_slots(img, k)
+                full_closure_offer = (st.hand_full and not st.is_ready and not st.upgrade_pending
+                                      and free == {3, 4, 5})
                 # 寻呼模块可能只剩一两名候选。须有本轮协议确认，不能凭折扣价签认定。
                 if packet_short_offer:
                     if free not in ({5}, {4, 5}) or packet_short_offer.keys() != free:
@@ -6114,6 +6507,7 @@ class StrongholdVision:
             eff_in_shop = bool(in_shop_only)
             badge_catalog = self.matcher.shop_clean_to_entry if eff_in_shop else self.matcher.clean_to_entry
             matched_cards: list[tuple[float, float, str, str, int | None, float]] = []
+            exact_equipment = set()
             for b in strip_boxes:
                 # 字典精确命中也可能来自底边小字（例如低分的单字符 W）。
                 if b.score < 0.45:
@@ -6155,6 +6549,10 @@ class StrongholdVision:
                         near.sort(key=lambda item: item[0])
                         card_price = near[0][1]
                 matched_cards.append((b.cx, b.cy, cname, ckind, card_price, conf))
+                # 匹配器还接受别名和近似字，保留原文精确命中的位置，不能只看纠正后的名字。
+                if (eff_theme == "closure" and ckind == "equipment" and .90 <= conf <= 1
+                        and "".join(b.text.split()) == cname and badge_catalog.get(cleaned_b) == (cname, ckind)):
+                    exact_equipment.add((b.cx, b.cy, cname))
 
             if st.level is None and st.round_num == 1:
                 st.level = 1
@@ -6168,6 +6566,11 @@ class StrongholdVision:
                         deduped_cards[-1] = item_mc
                 else:
                     deduped_cards.append(item_mc)
+            # 满员时晋升横幅可能已消失。三个独立零价环还须有至少两张原槽干员，
+            # 下方继续检查付费价签及物理卡位，不能凭环推断卡名。
+            if (full_closure_offer and not controls_only and len(deduped_cards) in (2, 3)
+                    and all(c[3] == "operator" and c[4] in (None, 0) and c[5] >= .85 for c in deduped_cards)):
+                st.in_promo_pick = True
             # 实机三合一免费三选一结构化检测：兼容无标价(None)与显式 0 金圆圈(0)，且放宽横坐标阈值至 0.36w 覆盖左移布局！
             # 经典版用实测三个青色零价环或明确标题，不能把漏读价签当成免费晋升。
             if not classic_k and not st.in_promo_pick and 1 <= len(deduped_cards) <= 3:
@@ -6214,7 +6617,9 @@ class StrongholdVision:
                 st.shop_capacity = None
             if controls_only:
                 return st
-            detected = self._visible_shop_rects(img, k, eff_theme)
+            # 三个环已按固定槽框命中。卡面亮边和 OCR 框会随详情关闭动画漂移。
+            full_closure_offer = full_closure_offer and st.in_promo_pick
+            detected = {} if full_closure_offer else self._visible_shop_rects(img, k, eff_theme)
             physical = []
             if st.in_promo_pick:
                 boxes = {s: classic_cards[s] if classic_k else
@@ -6233,12 +6638,28 @@ class StrongholdVision:
                 if deduped_cards:
                     physical = promo_columns(
                         [(card[0], card[1]) for card in deduped_cards], boxes,
-                        allow_centered=not classic_k and not detected and
+                        allow_centered=not full_closure_offer and not classic_k and not detected and
                         ("择奖励" in ready_txt or self._banner_is_promo(banner)),
                     )
                     if physical is None:
                         st.shop_layout_conflict = "免费选牌位置与卡框不符"
                         return st
+                if full_closure_offer and len(physical) < 3:
+                    missing = sorted(set(boxes) - set(physical))
+                    if (len(missing) != 1 or any(c[3] != "operator" or c[5] < .85 for c in deduped_cards)):
+                        st.shop_layout_conflict = f"晋升候选未核实，缺少槽位 {missing}"
+                        return st
+                    slot = missing[0]
+                    band = self._closure_name_band(boxes[slot])
+                    precise = self._closure_card_name(context, img, band, self.matcher.shop_clean_to_entry,
+                                                      all_cov_set, min_score=.90, isolated_glyph=True)
+                    if precise is None or precise[1] != "operator":
+                        st.shop_layout_conflict = f"晋升槽位 #{slot} 干员姓名未核实"
+                        return st
+                    # 与整排读数一起走下方相同的卡片、视觉记录和点击坐标生成流程。
+                    index = slot - 3
+                    physical.insert(index, slot)
+                    deduped_cards.insert(index, (band.center.x, band.center.y, precise[0], precise[1], 0, precise[2]))
 
             def _promo_rect(slot: int, tap: tuple[int, int]) -> PixelRect:
                 # 晋升卡的名称通常偏左，选中时“确认购买”则位于卡面中央。
@@ -6316,8 +6737,8 @@ class StrongholdVision:
                     promo_name_h += promo_pad
                 for slot_p, (cx, cy, cname, ckind, _cp, conf) in zip(physical, deduped_cards):
                     tap_pt = (int(round(cx)), max(int(h * 0.50), int(round(cy - h * 0.055))))
-                    if classic_k:
-                        tap = self.geo.shop_card_tap(slot_p, w, h, k)
+                    if classic_k or full_closure_offer:
+                        tap = self.geo.shop_card_tap(slot_p, w, h, k, theme=eff_theme)
                         tap_pt = (tap.x, tap.y)
                     p_rect = _promo_rect(slot_p, tap_pt)
                     if conf < 0.85 and (context is not None or self._custom_ocr_fn is not None):
@@ -6498,7 +6919,7 @@ class StrongholdVision:
                             return True
                         return upgrade_slot is not None and s_chk <= upgrade_slot
                     if not st.in_promo_pick:
-                        if classic_k and st.level is not None:
+                        if (classic_k or eff_theme == "closure") and st.level is not None:
                             return s_chk < (2 if st.level == 1 else 1 if st.level <= 3 else 0)
                         if st.level in (1, 2) and (0 not in slot_best) and (1 not in slot_best):
                             return s_chk <= 1
@@ -6525,6 +6946,11 @@ class StrongholdVision:
                             if prev_ai is not None and prev_ai[5] >= float(hit_ai["confidence"]):
                                 continue
                             rect_ai = card_rects[s_ai]
+                            if (prev_ai and prev_ai[3] == "equipment" and hit_ai["kind"] == "operator"
+                                    and not st.in_promo_pick and prev_ai[:3] in exact_equipment):
+                                band = self._closure_name_band(rect_ai)
+                                if band.x <= prev_ai[0] < band.x + band.w and band.y <= prev_ai[1] < band.y + band.h:
+                                    continue
                             price_ai = prev_ai[4] if prev_ai is not None else classic_prices.get(s_ai)
                             if price_ai is None and price_boxes:
                                 near_ai = [
@@ -6563,13 +6989,24 @@ class StrongholdVision:
                     if sold_flags[s_chk]:
                         continue
                     has_edge = edge_flags[s_chk]
-                    band = (classic_shop.name_rect(rect_chk) if classic_k else
-                            PixelRect(rect_chk.x, name_y, rect_chk.w, min(h - name_y, name_h)))
+                    if eff_theme == "closure":
+                        # 跟随实测卡框，避开左侧图标和上下边框，覆盖两档缩放的名字基线。
+                        band = self._closure_name_band(rect_chk)
+                    else:
+                        band = (classic_shop.name_rect(rect_chk) if classic_k else
+                                PixelRect(rect_chk.x, name_y, rect_chk.w, min(h - name_y, name_h)))
                     name_strip = self._crop_rect(img, band)
                     bright_name = bool(name_strip.size > 0 and int(name_strip.max()) > 48)
-                    if not (has_edge or bright_name):
+                    if not (has_edge or bright_name or (eff_theme == "closure" and prev_item is not None)):
                         continue
                     if context is None and self._custom_ocr_fn is None:
+                        continue
+                    if eff_theme == "closure":
+                        precise = self._closure_card_name(context, img, band, badge_catalog, all_cov_set)
+                        if precise is not None:
+                            name, kind, score = precise
+                            slot_best[s_chk] = (float(rect_chk.center.x), float(band.center.y),
+                                                name, kind, None, score)
                         continue
                     if classic_k:
                         precise = self._classic_card_name(context, img, rect_chk, badge_catalog, all_cov_set)
@@ -6590,24 +7027,16 @@ class StrongholdVision:
                             sub_rect = PixelRect(nx_s, name_y, nw_s, nh_s)
                         if sub_rect.w < 12 or sub_rect.h < 8:
                             continue
-                        if eff_theme != "closure":
-                            enh_crop = _enhance_frozen_red_channel(self._crop_rect(img, sub_rect), eff_theme)
-                            if self._custom_ocr_fn is not None:
-                                enh_img = img.copy()
-                                eh, ew = enh_crop.shape[:2]
-                                if eh > 0 and ew > 0:
-                                    enh_img[sub_rect.y : sub_rect.y + eh, sub_rect.x : sub_rect.x + ew] = enh_crop
-                                rr_boxes = self._run_ocr(context, enh_img, sub_rect)
-                            else:
-                                up_crop = cv2.resize(enh_crop, (0, 0), fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-                                rr_boxes = self._run_ocr(context, up_crop, PixelRect(0, 0, up_crop.shape[1], up_crop.shape[0]))
+                        enh_crop = _enhance_frozen_red_channel(self._crop_rect(img, sub_rect), eff_theme)
+                        if self._custom_ocr_fn is not None:
+                            enh_img = img.copy()
+                            eh, ew = enh_crop.shape[:2]
+                            if eh > 0 and ew > 0:
+                                enh_img[sub_rect.y : sub_rect.y + eh, sub_rect.x : sub_rect.x + ew] = enh_crop
+                            rr_boxes = self._run_ocr(context, enh_img, sub_rect)
                         else:
-                            if self._custom_ocr_fn is not None:
-                                rr_boxes = self._run_ocr(context, img, sub_rect)
-                            else:
-                                orig_crop = self._crop_rect(img, sub_rect)
-                                up_crop = cv2.resize(orig_crop, (0, 0), fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-                                rr_boxes = self._run_ocr(context, up_crop, PixelRect(0, 0, up_crop.shape[1], up_crop.shape[0]))
+                            up_crop = cv2.resize(enh_crop, (0, 0), fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+                            rr_boxes = self._run_ocr(context, up_crop, PixelRect(0, 0, up_crop.shape[1], up_crop.shape[0]))
                         for rb in rr_boxes:
                             if rb.score < 0.45:
                                 continue
@@ -6649,6 +7078,9 @@ class StrongholdVision:
                     slot_best[slot] = item
 
                 for slot, (cx, cy, cname, ckind, card_price, conf) in sorted(slot_best.items()):
+                    if eff_theme == "closure":
+                        # 卡名可能左对齐，不能按文字中心就近吸收邻卡价格。
+                        card_price = self.closure_card_price(context, img, card_rects[slot], strip_boxes=strip_boxes)
                     tap_pt = (int(round(cx)), max(int(h * 0.75), int(round(cy - h * 0.055))))
                     if classic_k:
                         tap = self.geo.shop_card_tap(slot, w, h, k)
@@ -6690,6 +7122,16 @@ class StrongholdVision:
                     s_i for s_i in range(6)
                     if sold_flags[s_i] and s_i not in st.shop_cards and not _is_upgrade_or_left_empty(s_i)
                 ]
+                if eff_theme == "closure" and st.sold_shop_slots:
+                    # 整排及单槽查名之后再核对，绝不覆盖已经读出的商品。
+                    candidates = [i for i in range(6) if not sold_flags[i] and i not in st.shop_cards
+                                  and not _is_upgrade_or_left_empty(i)]
+                    recovered = self._closure_occluded_sold(
+                        context, img, card_rects, st.sold_shop_slots, candidates, strip_boxes)
+                    if recovered:
+                        st.sold_shop_slots = sorted(recovered.union(st.sold_shop_slots))
+                        for i in recovered:
+                            edge_flags[i] = False
 
                 # 未读到卡名时通常可以点开详情。升级区只在有独立商品证据时标记为待核实。
                 for s_chk, rect in enumerate(card_rects):

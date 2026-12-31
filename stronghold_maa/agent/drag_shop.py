@@ -77,7 +77,11 @@ class OcrDragShop:
         free_cards = before and vis._has_free_pick_prices(image)
         if free_cards and not self.promo:
             raise AutoInputStopped("出现免费选择，取消原拖动，重新识别奖励")
-        if not verify and ready:
+        # 灰色刷新不代表收起。可露希尔须先排除亮键、等级牌及遮罩的矛盾证据。
+        gray = (ready and not expanded and actor.k in (.9, 1.)
+                and vis.detect_shop_theme(image, default="") == "closure"
+                and not vis.has_lit_refresh(image, actor.k))
+        if not verify and ready and not gray:
             return expanded
         with vis.same_frame_ocr(self.context, image):
             phase = vis.read_state(self.context, image, read_shop=False, controls_only=True,
@@ -90,14 +94,15 @@ class OcrDragShop:
             if before and phase.in_promo_pick and not self.promo:
                 raise AutoInputStopped("出现免费选择，取消原拖动，重新识别奖励")
             label = vis.shop_toggle_expanded(self.context, image)
-            if label is None or (ready and expanded != label):
+            if label is None or (ready and expanded != label and not gray):
                 return None
             if before and self.promo and label and not (phase.in_promo_pick or free_cards):
                 raise AutoInputStopped("免费选择已变化，取消原腾位操作")
             # The arrow and replacement dialog are only possible after a gesture.
             # If the HUD was dimmed, check them before any input as well.
-            if (not before or not ready) and (
-                vis.has_facing_prompt(self.context, image, include_sell=True)
+            if (not before or not ready or gray) and (
+                (gray and vis.find_facing_cancel_button_fast(image) is not None)
+                or vis.has_facing_prompt(self.context, image, include_sell=True)
                 or vis.read_equip_replace_cancel(self.context, image) is not None
             ):
                 return None

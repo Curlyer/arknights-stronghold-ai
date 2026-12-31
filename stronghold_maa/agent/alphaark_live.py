@@ -1255,18 +1255,38 @@ class AlphaArkTurn(ShopActionVerifier):
         o._check_auto_input("click_inspect_uncertain")
         img = self.frame()
         fresh = o.vision.read_state(self.context, img, read_shop=True, k=self.k, read_covenants=False)
-        if (not fresh.is_rest_phase or fresh.is_ready or fresh.is_battle or not fresh.in_promo_pick
-                or not fresh.hand_full or fresh.money is None or fresh.money != st.money
-                or o._state_round_token(fresh) != o._state_round_token(st)
-                or fresh.shop_layout_conflict or fresh.uncertain_shop_slots
-                or self._shop_sig(fresh) != self._shop_sig(st)
-                or not 1 <= len(fresh.shop_cards) <= 3
-                or any(c.kind != "operator" or c.bought or c.uncertain or c.price != 0
-                       or not self._same_promo_point(st.shop_cards[i], c, img.shape)
-                       for i, c in fresh.shop_cards.items())
-                or o.vision.has_detail_panel(img) or o.vision.is_sell_overlay_visible(self.context, img)
-                or set(o.vision.detect_occupied_bench_slots(img, k=self.k)) != set(range(10))):
-            raise _UnconfirmedShopAction("晋升牌面、回合或整备区已变化，未卖牌")
+
+        def stop(reason):
+            raise _UnconfirmedShopAction(f"晋升腾位复核失败，{reason}，未卖牌")
+
+        rnd = o._state_round_token(st)
+        observed = o._state_round_token(fresh)
+        if rnd is None or observed != rnd:
+            stop(f"回合不符（预期 {rnd}，读到 {observed}）")
+        if not fresh.is_rest_phase or fresh.is_ready or fresh.is_battle or not fresh.in_promo_pick:
+            stop("当前不是休整期晋升选牌")
+        if o.vision.has_detail_panel(img) or o.vision.is_sell_overlay_visible(self.context, img):
+            stop("详情或出售遮罩仍在")
+        if not fresh.shop_expanded or fresh.upgrade_pending or fresh.theme != st.theme:
+            stop("商店未展开、升级待确认或主题变化")
+        if fresh.money is None or fresh.money != st.money:
+            stop(f"余额不符（预期 {st.money}，读到 {fresh.money}）")
+        if not fresh.hand_full or set(o.vision.detect_occupied_bench_slots(img, k=self.k)) != set(range(10)):
+            stop("整备区未确认满员")
+        if fresh.shop_layout_conflict:
+            stop(fresh.shop_layout_conflict)
+        if fresh.uncertain_shop_slots:
+            stop(f"存在未核实槽位 {fresh.uncertain_shop_slots}")
+        if fresh.theme == "closure" and len(st.shop_cards) == 3:
+            if o.vision._closure_free_slots(img, self.k) != {3, 4, 5}:
+                stop("原槽三枚零价环未核实")
+        if not 1 <= len(fresh.shop_cards) <= 3 or self._shop_sig(fresh) != self._shop_sig(st):
+            stop("晋升牌面或槽位已变化")
+        for i, c in fresh.shop_cards.items():
+            if c.kind != "operator" or not c.name or c.bought or c.uncertain or c.price != 0:
+                stop(f"槽位 #{i} 未核实为免费干员")
+            if not self._same_promo_point(st.shop_cards[i], c, img.shape):
+                stop(f"槽位 #{i} 点击位置变化")
         return img
 
     def _promo_store(self, attr: str):
@@ -1374,7 +1394,14 @@ class AlphaArkTurn(ShopActionVerifier):
             )
             # A visible but contradictory panel cannot authorize editing the
             # ledger, or a sale. Keep the slot blocked across recovery turns.
-            if rd is not None and rd.panel_opened is True and rd.name:
+            # A rechecked matching title with no legible level only invalidates
+            # this slot. A conflicting identity, elite level or equipment still
+            # blocks the transaction.
+            level_missing = (same and rd.kind == "operator" and rd.panel_opened is True
+                             and getattr(rd, "panel_rechecked", False) is True
+                             and getattr(rd, "exact_title", False) is True and rd.confidence >= .9
+                             and rd.elite is None and getattr(rd, "level", None) is None and not rd.equips)
+            if rd is not None and rd.panel_opened is True and rd.name and not level_missing:
                 raise _UnconfirmedShopAction(
                     f"晋升腾位整备#{slot}「{name}」详情矛盾，已跳过本槽，未出售"
                 )
@@ -1685,8 +1712,7 @@ class AlphaArkTurn(ShopActionVerifier):
             if skip_refresh:
                 raise _UnconfirmedShopAction("本回合有未确认的刷新，已阻止重复扣款")
             self.current()
-            self.begin_refresh(st, seat.state["free"])
-            actor.refresh_shop(shop_expanded=True, button_center=st.refresh_button_center)
+            self.dispatch_refresh(actor, st, seat.state["free"])
             o._invalidate_after_recruitment_use("refresh")
             clear_free_cache = getattr(o, "_invalidate_free_refresh_cache", None)
             if callable(clear_free_cache):
@@ -2647,8 +2673,11 @@ class AlphaArkTurn(ShopActionVerifier):
             return
         if isinstance(seat, Seat):
             seat.layout_control.turn_started = self.turn_started_mono
+            if (seat.layout_control.is_coop and getattr(self.brain, "_uses_v040", False)
+                    and (self.coop_prep is None or not self.coop_prep.known_start)):
+                seat.layout_control.turn_started = None
         layout = self.brain.layout(seat)
-        rerank_note = format_layout_rerank_note(layout)
+        rerank_note = layout.get("prep_note") or format_layout_rerank_note(layout)
         if rerank_note:
             _safe_print(f"  {rerank_note}")
         source_note = format_layout_source(layout)

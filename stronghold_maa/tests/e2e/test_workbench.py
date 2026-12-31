@@ -382,16 +382,13 @@ def test_live_decision_order_is_from_executor(workbench, monkeypatch):
 
 def test_alphaark_battle_sim_setting_survives_reload(workbench):
     page, controller = workbench
-    assert page.click("#openSettings")
-    page.wait_for("byId('settingsDialog').open && byId('chkBattleSimRerank').checked")
-    assert page.eval_js("byId('selBattleSimLevel').value") == "auto"
-    assert page.click("[data-for=selBattleSimLevel] .cselect-trigger")
-    assert page.click("[data-for=selBattleSimLevel] [data-value=deep]")
+    page.wait_for("byId('chkBattleSimRerank').checked && thinkingSlider.value === '0'")
+    assert page.eval_js("thinkingMarks.map(mark => mark.dataset.level).join(',')") == "auto,fast,balanced,deep"
+    assert page.click(".thinking-level [data-level=deep]")
     deadline = time.monotonic() + 5
     while controller.get_manual_control()["battle_sim_level"] != "deep" and time.monotonic() < deadline:
         page.pump_events(50)
     assert controller.get_manual_control()["battle_sim_level"] == "deep"
-    page.eval_js("byId('settingsDialog').close()")
     for index, pref in enumerate(("combat", "balanced", "stack")):
         assert page.click(f".sim-marks button[data-pref={pref}]")
         page.wait_for(f"!writingPlacement && Number(placementSlider.value) === {index}")
@@ -407,14 +404,14 @@ def test_alphaark_battle_sim_setting_survives_reload(workbench):
     assert not controller.get_manual_control()["battle_sim_rerank"]
     assert page.open(page.eval_js("location.href"))
     page.wait_for("connected && metadataReady && !byId('chkBattleSimRerank').checked")
-    page.wait_for("byId('selBattleSimLevel').value === 'deep' && byId('selBattleSimLevel')._cselect.trigger.disabled")
+    page.wait_for("thinkingSlider.value === '3' && thinkingSlider.disabled")
     assert page.eval_js("placementSlider.disabled && placementSlider.value === '2'")
     assert page.click("#chkBattleSimRerank")
     deadline = time.monotonic() + 5
     while not controller.get_manual_control()["battle_sim_rerank"] and time.monotonic() < deadline:
         page.pump_events(50)
     assert controller.get_manual_control()["battle_sim_rerank"]
-    page.wait_for("!byId('selBattleSimLevel')._cselect.trigger.disabled && byId('selBattleSimLevel').value === 'deep'")
+    page.wait_for("!thinkingSlider.disabled && thinkingSlider.value === '3'")
 
 
 def test_license_and_source_in_settings(workbench):

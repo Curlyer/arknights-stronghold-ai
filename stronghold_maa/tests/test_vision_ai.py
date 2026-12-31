@@ -217,7 +217,10 @@ def test_vision_ai_status_web_api_and_ui() -> None:
     html = (ROOT / "ui" / "index.html").read_text(encoding="utf-8")
     js = (ROOT / "ui" / "console.js").read_text(encoding="utf-8")
     assert 'id="secVisionAi"' in html
-    assert 'id="chkVisionAiEnabled"' not in html
+    switch = html.split('id="chkVisionAiEnabled"', 1)[1].split(">", 1)[0]
+    assert " checked" not in switch and "vision_ai_enabled: this.checked" in switch
+    assert not ctrl.get_manual_control()["vision_ai_enabled"]
+    assert 'setC("chkVisionAiEnabled", mc.vision_ai_enabled === true)' in js
     assert 'id="btnPerceptOcr"' in html and "AI 识图" in html
     assert 'id="btnInstallVisionAi"' in html
     assert 'id="btnInstallOcrV6"' in html

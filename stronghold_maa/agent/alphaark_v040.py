@@ -71,6 +71,57 @@ def status(root: Path) -> dict:
         return {"available": False, "error": str(exc)}
 
 
+def layout_options(control, state, now: float) -> tuple[dict, str]:
+    from .alphaark_sim_rerank import normalize_battle_sim_level
+    from .coop_support import coop_turn_prep_limit_sec
+
+    settings = control.read_control() if control.read_control else {}
+    enabled = settings.get("battle_sim_rerank", True) is True
+    level = normalize_battle_sim_level(settings.get("battle_sim_level"))
+    options = {"trial": enabled, "search": False}
+    if not enabled or level in ("auto", "fast"):
+        return options, ""
+
+    limit = 4_000 if level == "balanced" else 10_000
+    if control.is_coop:
+        start = control.turn_started
+        if start is None or start > now:
+            return options, "休整起点未知"
+        if level == "deep":
+            if state.get("round") in (14, 15):
+                limit = 30_000
+            elif state.get("mates"):
+                limit = 15_000
+        # Leave room for the preceding trial, verification, drags and ready.
+        left = coop_turn_prep_limit_sec(state.get("round")) - (now - start)
+        reserve = max(12, 5 + len(state.get("board") or ()))
+        budget = int((left - reserve) * 1000)
+        if budget < 500:
+            return options, "余时不足"
+        limit = min(limit, budget)
+        options["unite"] = True
+    options.update(search=True, ms=limit)
+    return options, ""
+
+
+def layout_note(options, reply, skipped):
+    def summary(key):
+        if not options.get(key):
+            return "关"
+        data = reply.get(key) or {}
+        if "error" in data:
+            return "失败，保留原方案"
+        if data.get("why"):
+            return {"mates": "缺队友棋盘", "solo": "单人首领", "time": "余时不足"}.get(data["why"], data["why"])
+        if not data:
+            return "无候选"
+        return f'{data.get("fights", 0)} 场'
+    search = skipped or summary("search")
+    if options.get("search"):
+        search += f'（预算 {options["ms"]} 毫秒）'
+    return f'[AlphaArk 0.4.0] 试打 {summary("trial")}，搜索 {search}'
+
+
 class _SharedRuntime(AlphaArkRuntime):
     coop = False
     rain = False
@@ -95,7 +146,13 @@ class _SharedRuntime(AlphaArkRuntime):
             if (self.coop, self.rain) != (coop, rain):
                 self.close()
                 self.coop, self.rain = coop, rain
-            return super().request(op, state)
+            previous = self.timeout
+            try:
+                if op == "layout" and state and state.get("search") is True:
+                    self.timeout = min(35, max(5, state.get("ms", 30_000) / 1000 + 5))
+                return super().request(op, state)
+            finally:
+                self.timeout = previous
 
 
 _worker = _SharedRuntime(root=ROOT, checker=check, expected_version=VERSION)

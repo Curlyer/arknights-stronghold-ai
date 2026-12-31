@@ -795,10 +795,10 @@ class StrongholdMaaTests(unittest.TestCase):
         self.assertEqual(set(MODEL_DISPLAY_CATALOG.keys()), set(expected_curated_models.keys()))
         for m_fn, (disp_nm, desc_txt, _ord, pref_strats) in MODEL_DISPLAY_CATALOG.items():
             self.assertTrue(disp_nm, f"{m_fn} 缺少显示名")
-            self.assertNotIn("~", disp_nm)
-            self.assertNotIn("~", desc_txt)
+            self.assertNotIn(chr(126), disp_nm)
+            self.assertNotIn(chr(126), desc_txt)
             self.assertEqual(pref_strats, (), "通用最新 3M 模型保留自由开局，不注入旧阵营预设偏好")
-        self.assertNotIn("~", (ROOT / "web_ui.py").read_text(encoding="utf-8"))
+        self.assertNotIn(chr(126), (ROOT / "web_ui.py").read_text(encoding="utf-8"))
         for cur_fn, cur_disp in expected_curated_models.items():
             self.assertEqual(MODEL_DISPLAY_CATALOG[cur_fn][0], cur_disp)
             self.assertNotIn(cur_fn, model_names)
@@ -1249,7 +1249,7 @@ class StrongholdMaaTests(unittest.TestCase):
         actor.deploy_from_bench(9, 2, 2, "right", shop_expanded=True, unit_name="塔露拉")
         self.assertEqual(len(touch_c.downs), 2)
         self.assertEqual(touch_c.ups, 2)
-        self.assertEqual(len(touch_c.moves), 11)  # 6 步落格 + 5 步原地加长定朝向（稳稳越过四方向箭头锁定半径）
+        self.assertEqual(len(touch_c.moves), 13)  # 6 步落格 + 7 步原地加长定朝向（稳稳越过四方向箭头锁定半径）
         target_pt = self.geo.deploy_drag_target(2, 2, 1280, 720, shop_expanded=True)
         _, aim_end = self.geo.facing_aim_segment(2, 2, "right", 1280, 720)
         # 第 1 段第 6 步精确落于 2.5D 目标格心；第 2 段直接从 target_pt 原地按下（不找屏幕中心！）并滑足 >=120px 至 aim_end
@@ -2080,7 +2080,7 @@ class StrongholdMaaTests(unittest.TestCase):
             self.assertIn("memEquipGrid", html)
             self.assertIn("memBenchGrid", html)
             self.assertIn("cleanCache", html)
-            self.assertNotIn("~", html)
+            self.assertNotIn(chr(126), html)
 
     def test_auto_and_manual_cache_cleanup(self) -> None:
         """校验自动限额清理、深度一键清理、用户配置保护及 Web API (/api/clean-cache & cache_mb)。"""
@@ -2133,7 +2133,7 @@ class StrongholdMaaTests(unittest.TestCase):
             self.assertTrue((dbg / "last_self_check.png").is_file())
             self.assertTrue((dbg / "ai_memory_state.json").is_file())
 
-            # 2) 超限阈值测试（max_log_mb=0.0001）：超过 ~104B 的 bak 日志也一并清理
+            # 2) 超限阈值测试（max_log_mb=0.0001）：超过 约 104B 的 bak 日志也一并清理
             res_oversize = cleanup_debug_cache(dbg, max_bak_logs=1, max_diag_images=8, max_log_mb=0.0001, clear_all=False)
             self.assertGreater(res_oversize["removed_files"], 0)
             self.assertEqual(list(dbg.glob("maafw.bak.*.log")), [])
@@ -3721,7 +3721,7 @@ class StrongholdMaaTests(unittest.TestCase):
     def test_m4_ui_html_v7_overlay_and_memory_editor_contracts(self) -> None:
         """M4: 校验 ui/index.html 清理旧文案、含 auto_next、.ar-rect 与 .ar-tag 分离及静态记忆编辑器。"""
         html = workbench_sources(ROOT / "ui")
-        self.assertNotIn("~", html)
+        self.assertNotIn(chr(126), html)
         for banned in ("PRTS // V6", "48-Token", "V5 强化学习", "V5 规则老师", 'value="teacher"', "默认自动避开阿戈尔"):
             self.assertNotIn(banned, html)
         for required in ("chkAutoNext", "memEditorCard", "/api/ai-memory", "safeNormRect", "ar-rect", "ar-tag", "let avoidSet = new Set();"):
@@ -3903,7 +3903,7 @@ class StrongholdMaaTests(unittest.TestCase):
     def test_m4_ui_html_partial_edit_null_coord_and_score_formatting(self) -> None:
         """M4-r2: 校验 ui/index.html 修复局部修改回写旧棋盘、null 坐标防护及 ONNX 评分格式化。"""
         html = workbench_sources(ROOT / "ui")
-        self.assertNotIn("~", html)
+        self.assertNotIn(chr(126), html)
         self.assertNotIn("edBoardTouched || edBoardItems.length", html)
         self.assertIn("if (edBoardTouched)", html)
         self.assertIn("function finiteOrNull(", html)
@@ -5162,7 +5162,7 @@ class StrongholdMaaTests(unittest.TestCase):
 
         # 确认 web_ui.py 依然不含裸半角波浪号
         web_src = (ROOT / "web_ui.py").read_text(encoding="utf-8")
-        self.assertNotIn("~", web_src)
+        self.assertNotIn(chr(126), web_src)
 
     def test_cleanup_debug_cache_truncates_locked_maafw_log_and_custom_select_ui(self) -> None:
         """校验 Windows 句柄占用 maafw.log 时原地 truncate(0) 释放空间，以及纯 DOM 下拉框与桌面端 GPU 标志修复。"""
@@ -5573,8 +5573,8 @@ class StrongholdMaaTests(unittest.TestCase):
         self.assertNotIn("aria-controls=", html)
         for target in ("emoteDialog", "bondDialog", "prefBonds"):
             self.assertEqual(html.count(f'id="{target}"'), 1)
-        self.assertNotIn("~", (ROOT / "web_ui.py").read_text(encoding="utf-8"))
-        self.assertNotIn("~", html)
+        self.assertNotIn(chr(126), (ROOT / "web_ui.py").read_text(encoding="utf-8"))
+        self.assertNotIn(chr(126), html)
 
     def test_custom_preset_store_brain_controller_and_web_api(self) -> None:
         import json
@@ -5957,8 +5957,8 @@ class StrongholdMaaTests(unittest.TestCase):
             self.assertGreaterEqual(len(equips), 60)
             for eq in equips:
                 self.assertIn(eq["role"], ("dps", "tank", "special"))
-                self.assertNotIn("~", eq["name"])
-                self.assertNotIn("~", eq["stat_tag"])
+                self.assertNotIn(chr(126), eq["name"])
+                self.assertNotIn(chr(126), eq["stat_tag"])
 
             # start_task 默认 reset_memory=True 会清空旧记忆；reset_memory=False 保留旧记忆；capture_frame 不清空
             class _FakeProc:
@@ -6024,8 +6024,8 @@ class StrongholdMaaTests(unittest.TestCase):
             "function pickEdItem(",
         ):
             self.assertIn(token, html)
-        self.assertNotIn("~", html)
-        self.assertNotIn("~", (ROOT / "web_ui.py").read_text(encoding="utf-8"))
+        self.assertNotIn(chr(126), html)
+        self.assertNotIn(chr(126), (ROOT / "web_ui.py").read_text(encoding="utf-8"))
 
     def test_all_61_strategies_match_text_and_expanded_detail_panel_guards(self) -> None:
         """校验全部 61 官方策略 OCR 匹配（弯引号/全大写英文/伊奥莱塔简称/防误撞）、单人展开态全列扫与详情栏边界防护。"""

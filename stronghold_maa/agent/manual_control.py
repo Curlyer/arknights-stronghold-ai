@@ -45,8 +45,10 @@ def manual_settings(raw: dict, *, board_default: str) -> dict:
     return {
         **state,
         "pause_confirmed": state["paused"] and raw.get("pause_confirmed") is True,
-        "vision_ai_enabled": True,
+        "vision_ai_enabled": raw.get("vision_ai_enabled") is True,
         "block_risky_fallbacks": raw.get("block_risky_fallbacks") is not False,
+        "shadow_continue_on_timeout": raw.get("shadow_continue_on_timeout", True) is True,
+        "auto_restart_on_stall": raw.get("auto_restart_on_stall", True) is True,
         "auto_sell_muelsyse": raw.get("auto_sell_muelsyse", True) is True,
         "battle_sim_rerank": raw.get("battle_sim_rerank", True) is True,
         "battle_sim_level": normalize_battle_sim_level(raw.get("battle_sim_level")),

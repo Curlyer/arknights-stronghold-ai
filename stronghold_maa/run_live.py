@@ -37,8 +37,13 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from agent import generic_adb, ldplayer9
-from agent.device_discovery import discover_targets as _discover_targets
+from agent.device_discovery import (
+    discover_targets as _discover_targets,
+    pc_window_denies_input as _pc_window_denies_input,
+    pc_window_minimized as _pc_window_minimized,
+)
 from agent.device_target import connection_result
+from agent.live_restart import EXIT_CODE_AUTO_RESTART, TurnMonitor, enabled as restart_enabled
 from agent.runtime import LockBusy, debug_dir, file_lock
 from agent.main import (
     StrongholdAgentController, cleanup_debug_cache, register_guarded_click,
@@ -287,8 +292,15 @@ def _win32_methods_for_input(win32_input: str):
     return Shot.FramePool, Input.Seize, Input.Seize
 
 
-def _check_win32_frame_valid(ctrl: Any, win32_input: str) -> tuple[bool, str]:
-    """后台触控模式启动前校验首帧是否非黑屏，避免窗口最小化或硬件渲染拒绝导致盲点。"""
+def _check_win32_frame_valid(ctrl: Any, win32_input: str, hwnd: int = 0) -> tuple[bool, str]:
+    """启动前校验 Win32 窗口未最小化，且后台触控首帧非黑屏，避免窗口最小化或硬件渲染拒绝导致盲点。"""
+    if hwnd and _pc_window_minimized(hwnd):
+        deny_hint = (
+            "（另检测到 Windows 拒绝访问该窗口，若游戏以管理员运行，请使用管理员启动入口）"
+            if _pc_window_denies_input(hwnd)
+            else ""
+        )
+        return False, f"游戏窗口当前已最小化，请先还原为非最小化的 16:9 窗口模式后再启动。{deny_hint}"
     if normalize_win32_input(win32_input) == "seize":
         return True, ""
     if not hasattr(ctrl, "post_screencap"):
@@ -340,34 +352,6 @@ def _build_controller(target_kind: str, target_obj: Any, *, win32_input: str = "
         mouse_method=mouse_method,
         keyboard_method=keyboard_method,
     )
-
-
-def _pc_window_denies_input(hwnd: int) -> bool:
-    """只做只读窗口查询。明确拒绝访问才拦截，超时或未知结果交给原连接流程。"""
-    if sys.platform != "win32" or not hwnd:
-        return False
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        send = user32.SendMessageTimeoutW
-        send.argtypes = (
-            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
-            wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
-        )
-        send.restype = wintypes.LPARAM
-        result = ctypes.c_size_t()
-        # WM_NULL 会被提权窗口接受，不能用它判断能否交互。这里不移动鼠标、不按键。
-        for query in (0x0129, 0x0084):  # WM_QUERYUISTATE / WM_NCHITTEST
-            ctypes.set_last_error(0)
-            if send(hwnd, query, 0, 0, 0x0002, 200, ctypes.byref(result)):
-                return False
-            if ctypes.get_last_error() != 5:  # ERROR_ACCESS_DENIED
-                return False
-        return True
-    except (OSError, AttributeError, TypeError, ValueError, OverflowError):
-        return False
 
 
 def _pc_input_blocked(mode: str, kind: str, windows) -> bool:
@@ -460,7 +444,9 @@ def _connect_target(
         ctrl = _build_controller(kind, target, win32_input=eff_win32_input)
         if ctrl.post_connection().wait().succeeded:
             if kind == "win32":
-                ok_frame, frame_err = _check_win32_frame_valid(ctrl, eff_win32_input)
+                raw_hwnd = getattr(target, "hwnd", 0)
+                hwnd_val = int(getattr(raw_hwnd, "value", raw_hwnd) or 0)
+                ok_frame, frame_err = _check_win32_frame_valid(ctrl, eff_win32_input, hwnd_val)
                 if not ok_frame:
                     print(f"❌ [{label}] {frame_err}", flush=True)
                     return kind, None, 3
@@ -476,7 +462,20 @@ def _connect_target(
         retry = "原生 ADB" if mumu else "通用 ADB"
         print(f"[连接重试] 正在对原设备 {target.address} 尝试{retry}…", flush=True)
         return _connect_target("adb-native" if mumu else "adb-generic", [], devices, target.address)
-    print("❌ 控制器连接失败，请确认 PC 游戏窗口未最小化或模拟器已开启本地 ADB。")
+    if kind == "win32":
+        raw_hwnd = getattr(target, "hwnd", 0)
+        hwnd_val = int(getattr(raw_hwnd, "value", raw_hwnd) or 0)
+        if hwnd_val and _pc_window_denies_input(hwnd_val):
+            print(
+                f"❌ [{label}] Windows 拒绝访问游戏窗口（错误 5），截屏与触控均需与游戏保持同等权限。"
+                "若游戏以管理员运行，请改用「启动桌面端控制台(管理员·抓包推荐).bat」启动。",
+                flush=True,
+            )
+            return kind, None, 3
+        if hwnd_val and _pc_window_minimized(hwnd_val):
+            print(f"❌ [{label}] 游戏窗口当前已最小化，请先还原为非最小化的 16:9 窗口模式后再启动。", flush=True)
+            return kind, None, 3
+    print("❌ 控制器连接失败，请确认 PC 游戏窗口未最小化或模拟器已开启本地 ADB。", flush=True)
     return kind, None, 3
 
 
@@ -618,6 +617,10 @@ _OPENING_NODES = ("Stronghold_FlowSelectSoloTab", "Stronghold_FlowEnterSoloSim",
                   "Stronghold_PickBriefing")
 
 
+# 保留资源中的 1280 基准窄框。单局预检和正式管线都按 Maa 的负坐标从右边缘定位。
+_SOLO_ENTRY_ROI = [-184, 631, 170, 75]
+
+
 def _at_opening_screen(tasker: Any) -> bool:
     """从游戏首页、终端、活动大厅或开局准备页启动时允许单局开局。"""
     from maa.pipeline import JOCR, JRecognitionType, JTemplateMatch
@@ -632,13 +635,16 @@ def _at_opening_screen(tasker: Any) -> bool:
         if image is None or not image.size:
             return False
         # 首页和终端有各自的二次校验。进入活动后仍须通过独立模拟和已选等级检查。
-        for name in (*_OPENING_NODES, "Stronghold_FlowArknightsTerminal", "Stronghold_FlowEnterStrongholdEvent",
+        for name in (*_OPENING_NODES, "Stronghold_FlowConfirmInfoOcr", "Stronghold_FlowArknightsTerminal", "Stronghold_FlowEnterStrongholdEvent",
                      "Stronghold_FlowCoopSearch"):
             recognition = tasker.resource.get_node_data(name)["recognition"]
             if recognition["type"] not in recognizers:
                 continue
             kind, params = recognizers[recognition["type"]]
-            job = tasker.post_recognition(kind, params(**recognition["param"]), image)
+            param = dict(recognition["param"])
+            if name == "Stronghold_FlowEnterSoloSim":
+                param["roi"] = _SOLO_ENTRY_ROI
+            job = tasker.post_recognition(kind, params(**param), image)
             detail = job.wait().get()
             if detail and detail.nodes and detail.nodes[0].recognition.hit:
                 return True
@@ -727,6 +733,7 @@ def _auto_flow_override(
                "custom_action_param": {"step": "ready"}}
         for name in ("Stronghold_ClickConfirmBtn", "Stronghold_ClickConfirmIconFallback")
     }
+    nodes["Stronghold_FlowEnterSoloSim"] = {"roi": _SOLO_ENTRY_ROI}
     if auto_next:
         nodes["Stronghold_AutoStrategyConfirm"] = {"custom_action_param": {**common, "dry_run": False}}
     else:
@@ -768,6 +775,37 @@ def _auto_flow_override(
             else:
                 nodes[node_name] = dict(patch)
     return nodes
+
+
+def _restart_reason(core) -> str:
+    if core is None or getattr(core, "loop_stop_requested", False):
+        return ""
+    direct = getattr(core, "_stall_reason", None)
+    monitor = getattr(core, "_turn_monitor", None)
+    if isinstance(direct, str) and direct:
+        return direct if restart_enabled(core.read_manual_control()) else ""
+    if isinstance(monitor, TurnMonitor) and monitor.reason:
+        return monitor.requested(core.read_manual_control()) or ""
+    return ""
+
+
+def _wait_task_interruptibly(job: Any, core=None) -> str | None:
+    """定期回到 Python 主线程处理 Ctrl+C，旧版任务句柄仅支持 wait。"""
+    if getattr(job, "job_id", None) == 0:
+        return  # 无效任务的 done 不会变为真，交给调用方检查 succeeded。
+    while True:
+        reason = _restart_reason(core)
+        if reason:
+            return reason
+        done = getattr(job, "done", None)
+        if callable(done):
+            done = done()
+        if not isinstance(done, bool):
+            job.wait()
+            return
+        if done:
+            return
+        time.sleep(.05)
 
 
 @_single_instance
@@ -964,6 +1002,7 @@ def run_task(
         pkt_src_low.startswith(("replay://", "pcap://"))
         or (bool(pkt_src_low) and "://" not in pkt_src_low and pkt_src_low.endswith((".jsonl", ".pcap", ".pcapng")))
     )
+    core._live_restart_enabled = mode in ("single", "auto") and not is_offline_pkt
     use_hybrid_packet_auto = (use_native and mode == "auto" and not is_offline_pkt)
 
     if use_native and not use_hybrid_packet_auto:
@@ -984,9 +1023,9 @@ def run_task(
     from maa.tasker import Tasker
 
     windows, adb_devices = _discover_targets()
-    print(f"[设备探测] 发现桌面窗口 {len(windows)} 个 | ADB/模拟器设备 {len(adb_devices)} 个")
+    print(f"[设备探测] 发现桌面窗口 {len(windows)} 个 | ADB/模拟器设备 {len(adb_devices)} 个", flush=True)
     for idx, w in enumerate(windows):
-        print(f"  [Win32 #{idx}] 标题={getattr(w, 'window_name', '')} | 类名={getattr(w, 'class_name', '')}")
+        print(f"  [Win32 #{idx}] 标题={getattr(w, 'window_name', '')} | 类名={getattr(w, 'class_name', '')}", flush=True)
     target_kind, ctrl, error = _connect_target(
         prefer_device, windows, adb_devices, adb_address, ld_touch,
         **({"win32_input": eff_win32_input} if eff_win32_input != "seize" else {}),
@@ -1044,7 +1083,7 @@ def run_task(
                 core.configure_info_source(common_param)
             while True:
                 job = tasker.post_task(entry, override)
-                job.wait()
+                _wait_task_interruptibly(job)
                 time.sleep(1.0)
         except KeyboardInterrupt:
             print("\n🛑 收到手动停止信号，已退出只读手操顾问。", flush=True)
@@ -1147,7 +1186,11 @@ def run_task(
         if use_node:
             core.configure_info_source(common_param)
         job = tasker.post_task(entry, override)
-        job.wait()
+        restart = _wait_task_interruptibly(job, core if mode in ("auto", "single") else None)
+        if restart:
+            print(f"[自动重启] {restart}，结束当前实机进程（75）", flush=True)
+            tasker.post_stop()
+            return EXIT_CODE_AUTO_RESTART
         if not job.succeeded and not getattr(core, "loop_stop_requested", False):
             print("❌ 实机任务未正常完成，请查看框架日志。", flush=True)
             return 6
@@ -1335,6 +1378,11 @@ def _run_packet_fast_task(
                 f"⚠️ 抓包通道受限（{pkt_st.get('state')}: {pkt_st.get('last_error')}），建议切换回 --perception-mode ocr。",
                 flush=True,
             )
+        if mode in ("auto", "single") and is_live_stream and not stop_event.is_set():
+            reason = _restart_reason(core)
+            if reason:
+                print(f"[自动重启] {reason}，结束当前实机进程（75）", flush=True)
+                return EXIT_CODE_AUTO_RESTART
         return 0 if res.get("ok") else 6
     except KeyboardInterrupt:
         stop_event.set()

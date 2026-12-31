@@ -124,6 +124,193 @@ def sale_entity(state: PacketMatchState, *, slot: int | None = None, origin: Cel
     return uid
 
 
+def _identity(unit):
+    name = unit.get("name")
+    stand_in = bool(unit.get("is_stand_in"))
+    return name, stand_in, unit.get("canonical_name") if stand_in else name
+
+
+def _ordinary(unit):
+    return bool(unit.get("name") and _identity(unit)[2] and not unit.get("elite")
+                and not unit.get("is_summon") and not unit.get("uncertain")
+                and not unit.get("equips") and not unit.get("equip_items"))
+
+
+def _free_page(shop):
+    return (len(shop) == 3 and len({c.get("name") for c in shop.values()}) == 3
+            and all(c.get("kind") == "operator" and c.get("name") and not c.get("bought")
+                    and not c.get("uncertain") and type(c.get("price")) is int and c["price"] == 0
+                    for c in shop.values()))
+
+
+def _full_frame(r, event, st):
+    p = event.payload
+    if (r.rejected or p.get("restored_from_cache") or r.interrupted(st) or not r.trade_mode or st.mode_id != r.trade_mode
+            or p.get("mode_id", st.mode_id) != st.mode_id or event.seq <= r.before_seq or event.seq != st.last_seq
+            or not r.seat or p.get("my_seat") != r.seat or p.get("seat") != r.seat
+            or p.get("view_seat") not in (None, r.seat) or not r.round or p.get("round_num") != r.round
+            or not st.is_rest_phase or not st.roster_known or st.is_spectating or st.decision_active
+            or p.get("inventory_observed") is not True or p.get("roster_known") is not True
+            or p.get("is_rest_phase") is not True or p.get("in_promo_pick") is not st.in_promo_pick
+            or p.get("ok") is False or p.get("success") is False
+            or any(p.get(key) for key in ("incremental", "unknown_ids", "error", "is_battle", "is_ready",
+                                          "is_decision_phase", "is_spectating", "overflow_bench"))
+            or type(r.money) is not int or type(p.get("money")) is not int or p["money"] != st.money
+            or type(p.get("level")) is not int or r.level != st.level or r.level != p["level"]
+            or r.free != st.free_refreshes or st.overflow_entity_ids
+            or r.bag != st.equip_bag or r.equip_entity_ids != st.equip_entity_ids
+            or r.summons != st.summon_board_cells):
+        return False
+    if r.kind == "buy":
+        # 354 在没有对应上行标签时会写 receipt。inventory_observed 已验证本席新序号。
+        if (event.kind != "action_ack" or p.get("source_msg") != 354 or p.get("replace_shop") is not True
+                or ("ack_seq" in p and (type(p["ack_seq"]) is not int or p["ack_seq"] <= 0))
+                or (p.get("slot") is not None and p["slot"] != r.slot)):
+            return False
+    elif event.kind != "round_sync" or p.get("source_msg") != 306 or r.frozen != st.frozen:
+        return False
+
+    # 归一化按位置覆盖。重复位置、无效记录或残缺列表不能借缓存补齐。
+    ids = {"units": st.board_entity_ids, "bench": st.bench_entity_ids, "equip_bag": st.equip_entity_ids}
+    for key, records in (("units", st.board_units | st.summon_board_cells), ("bench", st.bench_units),
+                         ("equip_bag", st.equip_bag), ("shop_cards", st.shop_cards)):
+        rows = p.get(key)
+        if not isinstance(rows, list) or len(rows) != len(records):
+            return False
+        remaining = set(records)
+        for row in rows:
+            if (not isinstance(row, dict) or not row.get("name") or row.get("uncertain")
+                    or row.get("removed") or row.get("occupied") is False):
+                return False
+            coords = (row.get("col"), row.get("row")) if key == "units" else (row.get("slot"),)
+            if any(type(i) is not int for i in coords):
+                return False
+            pos = coords if key == "units" else coords[0]
+            if pos not in remaining:
+                return False
+            remaining.remove(pos)
+            if key == "shop_cards":
+                card = records[pos]
+                if (row.get("bought") or type(row.get("price")) is not int
+                        or any(row.get(k) != card.get(k) for k in ("name", "price", "kind"))):
+                    return False
+                continue
+            unit = records[pos]
+            if key == "units" and pos in st.summon_board_cells:
+                if not row.get("is_summon") or row["name"] != unit:
+                    return False
+                continue
+            if (row["name"] != unit["name"] or row.get("elite", False) is not unit["elite"]
+                    or row.get("entity_id") != ids[key].get(pos)
+                    or bool(row.get("is_summon")) != bool(unit.get("is_summon"))):
+                return False
+            if key != "equip_bag" and (row.get("equips", unit["equips"]) != unit["equips"]
+                                       or row.get("equip_items", unit["equip_items"]) != unit["equip_items"]):
+                return False
+    return True
+
+
+def _fresh_unit(r, event, st, pos, unit):
+    old = {**r.board_entity_ids, **r.bench_entity_ids}
+    new = {**st.board_entity_ids, **st.bench_entity_ids}
+    # 旧版 306 的未变棋盘格可能没有编号。参与交易的每一格必须有编号。
+    prior = [*old.values(), *r.equip_entity_ids.values()]
+    uid = new.get(pos)
+    group = "bench" if isinstance(pos, int) else "units"
+    return bool(uid and uid not in prior and len(prior) == len(set(prior))
+                and all(type(i) is int and i > 0 for i in prior)
+                and r.bench_entity_ids.keys() == r.bench.keys()
+                and all(old.get(i) == new.get(i) for i in (*st.board_units, *st.bench_units) if i != pos)
+                and r.inventory_id(event, group, pos, unit) == uid)
+
+
+def promotion_confirmed(r, event, st):
+    """两个普通副本和第三张来牌只生成一个新实体，原位以外的库存必须逐格一致。"""
+    if (r.promo or not st.in_promo_pick or not _full_frame(r, event, st) or not _free_page(st.shop_cards)):
+        return False
+    old = {**r.board, **r.bench}
+    new = {**st.board_units, **st.bench_units}
+    changed = {i for i in old if old[i] != new.get(i)}
+    kept = changed.intersection(new)
+    added = new.keys() - old.keys()
+    if added:
+        # 只有购买导致两个整备副本消失时，新实体才允许进入原先的空整备格。
+        ack = event.payload.get("ack_seq")
+        if (r.kind != "buy" or kept or len(added) != 1 or len(changed) != 2
+                or type(ack) is not int or ack <= r.shop_ack_floor or ack != st.shop_ack_seq
+                or event.payload.get("incremental") is not False or event.payload.get("duplicate_ack")
+                or len(new) != len(old) - 1 or not changed <= r.bench.keys()
+                or not added <= st.bench_units.keys() or st.overflow_bench
+                or any(type(i) is not int or not 0 <= i < 10 for i in changed | added)):
+            return False
+        pos = added.pop()
+    elif len(kept) == 1:
+        pos = kept.pop()
+    else:
+        return False
+    elite = new[pos]
+    identity = _identity(elite)
+    if (not elite.get("elite") or elite.get("is_summon") or elite.get("equips") or elite.get("equip_items")
+            or not _fresh_unit(r, event, st, pos, elite)
+            or not changed.issubset(r.board_entity_ids.keys() | r.bench_entity_ids.keys())):
+        return False
+    if r.kind == "sell":
+        sold = r.origin if r.origin is not None else r.slot
+        if (sold not in changed or not _ordinary(old[sold]) or _identity(old[sold])[2] != "伊桑"
+                or identity[2] == "伊桑" or st.money != r.money + 1):
+            return False
+        changed.remove(sold)
+    else:
+        card = r.shop.get(r.slot) or {}
+        price = card.get("price")
+        if (card.get("kind") != "operator" or card.get("bought") or type(price) is not int or not 0 < price <= r.money
+                or st.money != r.money - price or _identity(card) != identity
+                or (r.name and r.name != card["name"])):
+            return False
+        # 换页无法反推出被点的物理槽，只允许身份、阶级和报价完全相同的副本。
+        for other in r.shop.values():
+            if other.get("bought") or other.get("name") != card["name"]:
+                continue
+            if (other.get("kind") != "operator" or not _ordinary(other) or _identity(other) != identity
+                    or other.get("chess") != card.get("chess") or type(other.get("price")) is not int
+                    or other["price"] != price):
+                return False
+    return len(changed) == 2 and all(_ordinary(old[i]) and _identity(old[i]) == identity for i in changed)
+
+
+def free_pick_confirmed(r, event, st):
+    """核对满员前最后一个空位和领到的干员。同页重排仍然算同一页。"""
+    if (not r.promo or r.kind != "buy" or not _free_page(r.shop) or r.money != st.money
+            or len(r.bench) != 9 or set(st.bench_units) != set(range(10)) or r.board != st.board_units
+            or not _full_frame(r, event, st)):
+        return False
+    if not r.bench.keys() < st.bench_units.keys():
+        return False
+    slot, = st.bench_units.keys() - r.bench.keys()
+    arrival = st.bench_units[slot]
+    card = r.shop.get(r.slot) or {}
+    if (not _ordinary(arrival) or not _ordinary(card) or _identity(arrival) != _identity(card)
+            or any(st.bench_units[i] != u for i, u in r.bench.items())
+            or not _fresh_unit(r, event, st, slot, arrival)):
+        return False
+    if st.in_promo_pick:
+        return (_free_page(st.shop_cards)
+                and {_identity(c) for c in st.shop_cards.values()} != {_identity(c) for c in r.shop.values()})
+    return bool(st.shop_cards and all(c["price"] > 0 for c in st.shop_cards.values()))
+
+
+def offer_refilled(r, event, st, vacancy):
+    """新页只解锁交还抓包时记录的那次腾位。"""
+    before, slot, sold_id = vacancy
+    return ((r.epoch, r.round, r.seat, r.trade_mode) == (before.epoch, before.round, before.seat, before.trade_mode)
+            and r.shop == before.shop and r.money == before.money and r.level == before.level
+            and r.bench == before.bench and r.bench_entity_ids == before.bench_entity_ids
+            and r.board == before.board and r.board_entity_ids == before.board_entity_ids
+            and r.bag == before.bag and r.equip_entity_ids == before.equip_entity_ids
+            and slot not in r.bench and st.bench_entity_ids.get(slot) != sold_id
+            and free_pick_confirmed(r, event, st))
+
+
 class PendingReceipt:
     def __init__(self, state: PacketMatchState, kind: str, *, slot: int | None = None,
                  origin: Cell | None = None, target: Cell | None = None,
@@ -161,7 +348,12 @@ class PendingReceipt:
                                      or state.is_ready or state.is_question_round) else None)
         self.board_entity_ids = (getattr(state, "board_entity_ids", {}).copy()
                                  if moving or self.kind in ("buy", "sell", "equip") else {})
-        self.summons = getattr(state, "summon_board_cells", {}).copy() if moving else {}
+        self.summons = (getattr(state, "summon_board_cells", {}).copy()
+                        if moving or self.kind in ("buy", "sell", "equip") else {})
+        self.trade_mode = (self.mode_id if self.kind in ("buy", "sell") and state.is_coop_mode
+                           and state.roster_known and state.is_rest_phase and not self.overflow_before
+                           and not (state.is_ready or state.is_battle or state.is_spectating or state.decision_active)
+                           else None)
         self.client_layout_seen = False
         self.client_positions: dict[str, list] = {}
         self.detail_closed = False
@@ -175,13 +367,18 @@ class PendingReceipt:
         self.communicator_pool: frozenset[str] | None = None
         self.bag = state.equip_bag.copy()
         self.equip_entity_ids = (getattr(state, "equip_entity_ids", {}).copy()
-                                 if self.kind == "equip" or ethan else {})
+                                 if self.kind in ("equip", "buy", "sell") else {})
+        self.is_beacon = (self.kind == "equip" and state.is_coop_mode
+                          and (self.bag.get(slot) or {}).get("name") == "信标")
+        self.beacon_pool = frozenset()
+        self.beacon_offer = {}
         self.last_event = "无"
         self.grip: tuple[int, int] | None = None
         self.shop_expanded: bool | None = None
         self.rejected = False
         self.refresh_declined = False
         self.refresh_ack_only = False
+        self.refresh_funds_changed = False
         self.refresh_progress = False
         if self.kind == "refresh":
             # The shadow is the pre-click packet ledger. Never replace it with an OCR read.
@@ -324,6 +521,11 @@ class PendingReceipt:
             return True
         if event.kind not in _SYNC:
             return False
+        if self.is_beacon:
+            from .packet_wait import beacon_arrived
+            return beacon_arrived(self, event, state)
+        if self.kind == "refresh" and (self.money != state.money or self.free != state.free_refreshes):
+            self.refresh_funds_changed = True
         typed = ack and action not in ("", "receipt", "command")
         if typed and self.kind and action != self.kind:
             if (self.kind, action) not in {("bench", "layout"), ("sell_equip", "sell")}:
@@ -422,6 +624,14 @@ class PendingReceipt:
         if self.kind == "buy":
             before = self.shop.get(self.slot)
             after = state.shop_cards.get(self.slot)
+            if not self.promo and (self.trade_mode or state.is_coop_mode):
+                free_page = len(state.shop_cards) == 3 and all(c.get("price") == 0 for c in state.shop_cards.values())
+                if free_page or ((state.in_promo_pick or p.get("in_promo_pick"))
+                                 and before and before.get("kind") == "operator"):
+                    return promotion_confirmed(self, event, state)
+            if self.promo and state.in_promo_pick and p.get("source_msg") == 354 and len(self.bench) == 9:
+                if free_pick_confirmed(self, event, state):
+                    return True
             if ((p.get("source_msg") == 306 or p.get("source_msg") == 354 and p.get("replace_shop") is True)
                     and p.get("inventory_observed") is True
                     and not p.get("incremental") and "shop_cards" in p
@@ -502,6 +712,8 @@ class PendingReceipt:
                     if not row.get("name") or not all(type(x) is int for x in pos) or pos in positions:
                         return False
                     positions.add(pos)
+            if not self.promo and (state.in_promo_pick or p.get("in_promo_pick")):
+                return promotion_confirmed(self, event, state)
             if self.origin is not None:
                 return self.origin not in state.board_units and self.sale_departed(state)
             if self.slot not in state.bench_units:
@@ -525,9 +737,6 @@ class PendingReceipt:
                     or sold_id in state.overflow_entity_ids):
                 return False
             board_same = self.board == state.board_units
-            if state.in_promo_pick:
-                return (board_same and self.bag == state.equip_bag
-                        and self._ethan_promotion_confirmed(event, state))
             if self.shop != state.shop_cards or self.bench.keys() != state.bench_units.keys():
                 return False
             old = self.bench.get(self.slot) or {}
@@ -844,49 +1053,6 @@ class PendingReceipt:
         gift_id = self.inventory_id(event, "equip_bag", slot, state.equip_bag[slot])
         return bool(gift_id and gift_id != unit_id and gift_id not in previous and gift_id == after_eq.get(slot))
 
-    def _ethan_promotion_confirmed(self, event: PacketEvent, state: PacketMatchState) -> bool:
-        """伊桑离场送出的第三张牌可直接合成，精英占回原槽并弹出免费三选一。"""
-        p = event.payload
-        if (not state.is_coop_mode or not state.is_rest_phase or p.get("my_seat") != self.seat
-                or p.get("inventory_observed") is not True or p.get("roster_known") is not True
-                or p.get("is_rest_phase") is not True or p.get("in_promo_pick") is not True
-                or p.get("unknown_ids") or p.get("error") or p.get("ok") is False
-                or p.get("success") is False or p.get("level") != self.level
-                or self.free != state.free_refreshes or p.get("is_decision_phase")
-                or p.get("is_ready") or p.get("is_battle")):
-            return False
-        old = self.bench.get(self.slot, {})
-        elite = state.bench_units.get(self.slot, {})
-        consumed = self.bench.keys() - state.bench_units.keys()
-        name = elite.get("name")
-        copies = [self.bench[i] for i in consumed]
-        if (_rule_name(old) != "伊桑" or not name or _rule_name(elite) == "伊桑" or not elite.get("elite")
-                or len(copies) != 2 or any(u.get("name") != name or _rule_name(u) != _rule_name(elite)
-                                            for u in copies)
-                or any(u.get("elite") for u in (old, *copies))
-                or any(u.get("is_summon") or u.get("equips") or u.get("equip_items")
-                       for u in (old, elite, *copies))):
-            return False
-        before, after = self.bench_entity_ids, state.bench_entity_ids
-        if (before.keys() != self.bench.keys() or after.keys() != state.bench_units.keys()
-                or after.keys() - before.keys() or len(set(before.values())) != len(before)
-                or any(type(uid) is not int or uid <= 0 for uid in before.values())
-                or self.slot not in after or after[self.slot] in before.values()
-                or len(p["bench"]) != len(after)
-                or self.inventory_id(event, "bench", self.slot, elite) != after[self.slot]
-                or any(before[i] != after[i] or self.bench[i] != state.bench_units[i]
-                       for i in after if i != self.slot)):
-            return False
-        offers = p["shop_cards"]
-        return (len(offers) == len(state.shop_cards) == 3
-                and all(isinstance(c, dict) and isinstance(c.get("name"), str) and c["name"]
-                        and c.get("kind") == "operator" and not c.get("bought") and not c.get("uncertain")
-                        and type(c.get("price")) is int and c["price"] == 0
-                        and type(c.get("slot")) is int for c in offers)
-                and {c["slot"] for c in offers} == state.shop_cards.keys()
-                and len({c["name"] for c in offers}) == 3
-                and all(state.shop_cards[c["slot"]].get("name") == c["name"] for c in offers))
-
     def _equipped_with_refill(self, event: PacketEvent, state: PacketMatchState) -> bool:
         """穿戴触发的奖励可能立即补回原槽。必须核对本席完整快照中接收者的新增装备。"""
         p = event.payload
@@ -968,7 +1134,7 @@ class PendingReceipt:
         """记录普通通讯机目标第一盟约内、当前等级可招募的干员、晋升和赠品。"""
         receipt = cls(state, "equip", slot=slot, recipient=recipient)
         item = receipt.bag.get(slot) or {}
-        if (item.get("name") != "简易通讯机" or item.get("elite") is not False
+        if (item.get("name") not in ("简易通讯机", "信标") or item.get("elite") is not False
                 or not state.roster_known or not state.is_rest_phase
                 or state.is_spectating or state.decision_active or state.is_ready or state.is_battle
                 or not receipt.level or receipt.promo or state.is_question_round or state.overflow_bench):
@@ -979,6 +1145,11 @@ class PendingReceipt:
             return receipt
         catalog = getattr(getattr(brain, "env", None), "catalog", None)
         operators = getattr(catalog, "operators", None) or {}
+        if item["name"] == "信标":
+            tier = getattr(operators.get(_rule_name(target)), "tier", None)
+            if receipt.is_beacon and type(tier) is int and tier > 0:
+                receipt.beacon_pool = frozenset(n for n, op in operators.items() if getattr(op, "tier", None) == tier)
+            return receipt
         bonds = getattr(operators.get(_rule_name(target)), "all_covenants", ())
         if not bonds:
             return receipt

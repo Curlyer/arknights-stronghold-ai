@@ -84,7 +84,7 @@ def would_resell(brain, seat, st, choice, *, held_refresh=True, last_round=False
     Reads the current table and ranks isolated inputs. Never observe a hypothetical
     state, advance the real turn counters, or generate a transaction/receipt.
     """
-    if (choice.kind != "buy" or getattr(brain, "variant", None) != "uabq_gf_split"
+    if (choice.kind != "buy" or getattr(brain, "variant", None) not in ("uabq_gf_split", "uabq_gf_v07_exp")
             or getattr(brain, "_economy_model", None) is not None):
         return False
     try:
@@ -271,7 +271,7 @@ def release_merged_recalls(brain, receipt, event, st) -> int:
     spot can then be filled by an unrelated free pick in the same turn.
     """
     marks = getattr(brain, "benched", None)
-    if (getattr(brain, "variant", None) != "uabq_gf_split" or not isinstance(marks, set)
+    if (getattr(brain, "variant", None) not in ("uabq_gf_split", "uabq_gf_v07_exp") or not isinstance(marks, set)
             or not marks or event is None or receipt.kind not in ("buy", "equip", "sell")):
         return 0
     try:

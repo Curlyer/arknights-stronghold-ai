@@ -130,16 +130,38 @@
               <small id="muelsyseHint">含免费领取</small>
               <input type="checkbox" role="switch" id="chkAutoSellMuelsyse" checked aria-label="缪尔赛思买后即卖" aria-describedby="muelsyseHint" onchange="updateManualSetting({auto_sell_muelsyse: this.checked})" />
             </label>
-            <label class="repeat-row" for="chkBlockRiskyFallbacks" title="识别或刷新异常时，只复核原动作，不改卖其他干员、不下人、不换穿装备。抓包超时只用 OCR 局部核对，等本人回执或下一回合再继续。正常决策不受影响。">
+            <label class="repeat-row" for="chkShadowContinueOnTimeout" title="抓包超时后只看一帧，按预计结果继续。本人回执到达即恢复同步。关闭后等待回执核实。">
+              <span><i data-icon="scan"></i>回执超时按影子继续</span>
+              <small id="shadowHint">可能与实机不同步</small>
+              <input type="checkbox" role="switch" id="chkShadowContinueOnTimeout" checked aria-describedby="shadowHint" onchange="updateManualSetting({shadow_continue_on_timeout: this.checked})" />
+            </label>
+            <label class="repeat-row" for="chkAutoRestartOnStall" title="实机操作长期无进展时重启助手并接回当前对局。暂停、停止和正常等待时不重启。">
+              <span><i data-icon="refresh"></i>卡住自动重启实机</span>
+              <small id="restartHint">保留对局记忆</small>
+              <input type="checkbox" role="switch" id="chkAutoRestartOnStall" checked aria-describedby="restartHint" onchange="updateManualSetting({auto_restart_on_stall: this.checked})" />
+            </label>
+            <label class="repeat-row" for="chkBlockRiskyFallbacks" title="识别或刷新异常时，只复核原动作，不改卖其他干员、不下人、不换穿装备。关闭影子继续时，抓包超时等待本人回执或下一回合。正常决策不受影响。">
               <span><i data-icon="scan"></i>高危动作额外屏蔽</span>
               <small id="riskyFallbackHint">异常时生效</small>
               <input type="checkbox" role="switch" id="chkBlockRiskyFallbacks" checked aria-label="高危动作额外屏蔽" aria-describedby="riskyFallbackHint" onchange="updateManualSetting({block_risky_fallbacks: this.checked})" />
             </label>
-            <label class="repeat-row sim-toggle" for="chkBattleSimRerank" title="开启后使用战斗推演重排候选站位。思考等级在设置中调整。">
+            <label class="repeat-row sim-toggle" for="chkBattleSimRerank" title="开启后按下方档位优化摆位。AlphaArk 0.4.0 和幻雨 0.4.0 使用原生试打与搜索。">
               <span><i data-icon="sliders"></i>摆位深度思考</span>
               <input type="checkbox" role="switch" id="chkBattleSimRerank" checked onchange="updateManualSetting({battle_sim_rerank: this.checked})" />
             </label>
-            <div class="sim-preference">
+            <div class="sim-preference thinking-level">
+              <label for="battleSimLevel">思考档位</label>
+              <input id="battleSimLevel" type="range" min="0" max="3" step="1" value="0" aria-valuetext="自动" aria-describedby="thinkingNote" />
+              <div class="sim-marks">
+                <button type="button" data-level="auto" class="chosen">自动</button>
+                <button type="button" data-level="fast">快速</button>
+                <button type="button" data-level="balanced">均衡</button>
+                <button type="button" data-level="deep">深入</button>
+              </div>
+              <small id="thinkingNote" aria-live="polite">战斗推演按模式自动选择档位</small>
+            </div>
+            <div class="sim-preference" id="placementPreference">
+              <label for="selBattleSimPreference">摆位偏好</label>
               <input id="selBattleSimPreference" type="range" min="0" max="2" step="1" value="1" aria-label="摆位偏好" aria-valuetext="均衡" aria-describedby="simPreferenceNote" />
               <div class="sim-marks">
                 <button type="button" data-pref="combat">保血</button>
@@ -1013,26 +1035,22 @@
 
           <label class="remember" title="采购阶段只跑经济模型并快捷落位，全部采购完成后再一次性切换摆位模型并开启推演，大幅减少多余拖拉与二次换位"><input type="checkbox" id="chkDeferPlacement" checked onchange="updateManualSetting({defer_placement_after_econ: this.checked})" />采购完再统一摆位（减少多余操作）</label>
         </div>
-        <div class="field settings-scale-row">
-          <label for="selBattleSimLevel">思考等级</label>
-          <select id="selBattleSimLevel" class="sel-inline" onchange="updateManualSetting({battle_sim_level: this.value})">
-            <option value="auto">自动 · 单人深入 / 联机快速</option>
-            <option value="fast">快速 · 40 次 / 1 秒</option>
-            <option value="balanced">均衡 · 160 次 / 4 秒</option>
-            <option value="deep">深入 · 400 次 / 10 秒</option>
-          </select>
-        </div>
-        <div class="context-note is-passive">战斗推演的开关与摆位偏好已移至作战台「操作偏好」。支持推演的模型可在局中调整，终局以战斗为先。</div>
+        <div class="context-note is-passive">深度思考开关、思考档位和摆位偏好已移至作战台「操作偏好」。局中调整后，下次规划摆位时生效。</div>
       </div>
     </details>
 
     <details class="rail-fold" id="secVisionAi" open>
       <summary>
         <span>AI 识图模型</span>
-        <span class="fold-meta" id="vaiSummaryMeta">ONNX 极速识图<span class="fold-caret" aria-hidden="true">▾</span></span>
+        <span class="fold-meta" id="vaiSummaryMeta"><span id="vaiMode">全量 OCR</span><span class="fold-caret" aria-hidden="true">▾</span></span>
       </summary>
       <div class="rail-fold-body">
-        <p class="field-hint">自动识别商店、棋盘、装备与数字。遇到文字或低置信度结果时由文字识别辅助确认。</p>
+        <label class="repeat-row" for="chkVisionAiEnabled">
+          <span><i data-icon="scan"></i>AI 辅助识图</span>
+          <small>默认关闭</small>
+          <input type="checkbox" role="switch" id="chkVisionAiEnabled" aria-describedby="vaiHint" onchange="updateManualSetting({vision_ai_enabled: this.checked})" />
+        </label>
+        <p class="field-hint" id="vaiHint">关闭时使用全量 OCR 与详情核对。开启后，已安装的模型会辅助识别商店、棋盘、装备和数字。</p>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0;font-size:12px">
           <span id="vaiShopBadge" class="info-pill">商店卡面: 检测中</span>
           <span id="vaiFieldBadge" class="info-pill">棋盘小人: 检测中</span>
@@ -1055,7 +1073,7 @@
       </summary>
       <div class="rail-fold-body">
         <div class="toggles">
-          <label><input type="checkbox" id="chkHotkeys" checked /> Win32 快捷键加速（D 刷店 / S 冻结 / X 卖牌）</label>
+          <label><input type="checkbox" id="chkHotkeys" checked /> Win32 快捷键加速（D 刷店 / S 冻结 / A 调度中心 / C 就绪 / X 卖牌）</label>
           <label class="remember"><input type="checkbox" id="chkResetMemoryOnStart" checked />启动前重置记忆</label>
           <label class="remember" title="跳过正常两帧确认格的回合初重复点查，仅核对高危/异常格；人口不符自动升级全量"><input type="checkbox" id="chkBoardVerifyHighRisk" onchange="updateManualSetting({board_verify_mode: this.checked ? 'high_risk' : 'full'})" />仅高危格回核·提速</label>
         </div>

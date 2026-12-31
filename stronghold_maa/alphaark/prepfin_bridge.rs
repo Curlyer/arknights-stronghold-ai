@@ -96,6 +96,8 @@ impl Engine {
             // across rounds or project a guessed teammate into the live board.
             let mut seats = vec![aa::econ::team::snap(g, &self.sh.tabs)];
             for mate in mates.iter().take(3) {
+                // A null teammate denotes an eliminated seat, never a default 30 HP player.
+                if mate.is_null() { continue; }
                 let other = self.seat(mate)?;
                 seats.push(aa::econ::team::snap(&other, &self.sh.tabs));
             }
@@ -131,14 +133,32 @@ impl Engine {
         let sh = &self.sh;
         let t = prepfin::Tables { tabs: &sh.tabs, gains: &sh.gains, score: &sh.score };
         let obs = prepfin::Prep { st: prep_stats(q), score: None };
-        let opts = prepfin::Opts { summons: false, overflow: false, trial: Some(false) };
+        let opts = prepfin::Opts { summons: false, overflow: false, trial: Some(q["trial"].as_bool() == Some(true)) };
         let mut logits = prepfin::forward(sh.attn.as_ref().ok_or("missing economy network")?);
         let mut net = prepfin::Net { swap: false, lay: true, logits: &mut logits };
         let result = prepfin::finish(g, &t, &prep.generation, &obs, opts, &mut net)?;
-        // Read the board AFTER the layer plan and placement, not step 3's draft.
+        let search = if q["search"].as_bool() == Some(true) {
+            let mut ask = json!({"search":true, "unite":q["unite"],
+                "teamLp":q.get("team_lp").unwrap_or(&q["teamLp"])});
+            if let Some(ms) = q["ms"].as_u64() { ask["ms"] = json!(ms.min(30_000)); }
+            if prep.coop && g.wave.is_none() {
+                // Convert the adapter's seat rows before upstream assigns distinct teammate UIDs.
+                let mut team = Vec::new();
+                for row in arr(&q["mates"]).iter().take(3) {
+                    if row.is_null() { team.push(Value::Null); continue; }
+                    let mate = self.seat(row)?;
+                    let mut state = aa::prepjson::state(&mate);
+                    state["level"] = json!(mate.shop.level);
+                    team.push(state);
+                }
+                ask["mates"] = json!(team);
+            }
+            aa::prepjson::search(self.sh, &prep.generation, g, &ask, &result.placed)
+        } else { Value::Null };
+        // Return only the final board, including any successful trial and search.
         let plan = aa::layout::board_plan(g);
         Ok(json!({"plan":plan_json(&plan), "source":"prepfin", "links":g.econ_links,
-                  "layer_plan":result.lc, "scored":0}))
+                  "trial":result.lc.get("tr"), "search":search, "layer_plan":result.lc, "scored":0}))
     }
 
     fn prep_field(&self, g: &mut Game, uid: u32) -> Result<Value> {

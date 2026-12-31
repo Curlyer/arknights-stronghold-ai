@@ -554,6 +554,10 @@ class StrongholdCatalogMapper:
         }
         if kind == "operator" and not bought:
             out.update(operator_identity(card))
+            if "chess" in card:
+                out["chess"] = card["chess"]
+        if card.get("uncertain"):
+            out["uncertain"] = True
         if "elite" in card and card["elite"] is not None:
             out["elite"] = bool(card["elite"])
         elif elite_hint is not None:
