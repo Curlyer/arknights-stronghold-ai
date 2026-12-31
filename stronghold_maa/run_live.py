@@ -754,15 +754,14 @@ def _auto_flow_override(
                 "custom_action_param": {"step": "search_coop", "play_mode": PLAY_MODE_COOP,
                                         "auto_next": auto_next},
             }
+        # 两种模式都可能直接到队伍页，右侧还有「继续搜寻」或「回到同盟」时主页按钮左移。
+        for name in ("Stronghold_FlowReturnHome", "Stronghold_FlowReturnHomeOcr"):
+            nodes.setdefault(name, {}).update({
+                "roi": [735, 576, 545, 144],
+                "custom_action_param": {"step": "settlement", "play_mode": PLAY_MODE_COOP,
+                                        "team_report": True, "auto_next": auto_next, "label": "返回主页"},
+            })
         if auto_next:
-            # 联机分两页。本人结果只在「下一步」出现前可读，返回主页页展示全队。
-            # 通关后右下角还有「继续搜寻」，此时「返回主页」左移到 x≈915@1280。
-            for name in ("Stronghold_FlowReturnHome", "Stronghold_FlowReturnHomeOcr"):
-                nodes[name] = {
-                    "roi": [735, 576, 545, 144],
-                    "custom_action_param": {"step": "settlement", "play_mode": PLAY_MODE_COOP,
-                                            "team_report": True, "auto_next": True, "label": "返回主页"},
-                }
             nodes["Stronghold_SettlementReport"] = {
                 "enabled": True, "next": ["Stronghold_AutoPlay"], "post_delay": 1500,
                 "custom_action_param": {"step": "settlement", "play_mode": PLAY_MODE_COOP,
