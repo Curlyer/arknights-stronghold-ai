@@ -14697,7 +14697,7 @@ class StrongholdAgentController:
                     "source": "packet_fast_decision_active",
                 }
             if image is not None and hasattr(bridge, "clear_stale_ready_if_visible"):
-                bridge.clear_stale_ready_if_visible(image, self.vision)
+                bridge.clear_stale_ready_if_visible(image, self.vision, context=context)
             if hasattr(bridge, "waiting_for_manual_ready") and bridge.waiting_for_manual_ready() is True:
                 self._live_waiting("手动就绪")
                 return False, {
